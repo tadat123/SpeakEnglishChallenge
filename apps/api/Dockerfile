@@ -12,7 +12,7 @@ COPY packages/shared ./packages/shared
 COPY apps/api ./apps/api
 
 RUN npm run build --workspace=@speak-right/shared && \
-    npx --prefix apps/api prisma generate && \
+    npx prisma generate --schema=apps/api/prisma/schema.prisma && \
     npm run build --workspace=@speak-right/api
 
 WORKDIR /app/apps/api
