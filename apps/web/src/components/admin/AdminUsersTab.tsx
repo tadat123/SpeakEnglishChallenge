@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Eye, Search, Send, Smartphone, Trophy, X } from 'lucide-react';
+import { Eye, Mic, Search, Send, Smartphone, Trophy, X } from 'lucide-react';
 import { appDialog } from '../AppDialogProvider';
+import { apiFetch, resolveMediaUrl } from '../../utils/apiClient';
 import { formatDayHeading } from './adminTypes';
 
 interface AdminUsersTabProps {
@@ -40,8 +41,8 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({
 
   const fetchUserDetails = async (userId: string) => {
     try {
-      const res = await fetch(`/api/admin/users/${userId}/details`, {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await apiFetch(`/api/admin/users/${userId}/details`, {
+        token,
       });
       if (res.ok) {
         const data = await res.json();
@@ -256,28 +257,71 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({
               <h4 className="text-xs font-black uppercase tracking-wider flex items-center gap-1.5 text-emerald-600">
                 <Trophy className="w-4 h-4" /> Lịch Sử Bài Thi Đã Làm ({inspectingUser.attempts?.length || 0})
               </h4>
-              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+              <div className="space-y-1.5 max-h-72 overflow-y-auto">
                 {inspectingUser.attempts?.length === 0 ? (
                   <p className={`text-xs text-center py-3 ${textSecondary}`}>Chưa nộp bài thi nào</p>
                 ) : (
-                  inspectingUser.attempts.map((att: any) => (
-                    <div
-                      key={att.id}
-                      className={`p-2.5 rounded-xl border flex items-center justify-between text-xs ${cardBg}`}
-                    >
-                      <div className="font-bold">
-                        {formatDayHeading(att.dayNumber, att.dayTitle || `Bài thi ngày ${att.dayNumber}`)}
+                  inspectingUser.attempts.map((att: any) => {
+                    const q11RecordedWords = (att.q11Pronunciation?.wordResults || []).filter(
+                      (w: any) => Boolean(w?.recordedAudioUrl)
+                    );
+                    return (
+                      <div
+                        key={att.id}
+                        className={`p-2.5 rounded-xl border space-y-2 text-xs ${cardBg}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-bold">
+                            {formatDayHeading(
+                              att.dayNumber,
+                              att.dayTitle || `Bài thi ngày ${att.dayNumber}`
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3">
+                            {q11RecordedWords.length > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-bold text-[10px]">
+                                <Mic className="w-3 h-3" /> {q11RecordedWords.length} file Q11
+                              </span>
+                            )}
+                            <span className="font-black text-blue-600">
+                              {att.score} / {att.totalPoints ?? 100}đ
+                            </span>
+                            <span className={`text-[10px] ${textSecondary}`}>
+                              {Math.round(((att.timeSpentMs ?? att.clientTimeMs) || 0) / 1000)}s
+                            </span>
+                          </div>
+                        </div>
+
+                        {q11RecordedWords.length > 0 && (
+                          <details className="pt-1.5 border-t border-slate-200/60 dark:border-slate-700/60">
+                            <summary className="cursor-pointer select-none text-[11px] font-extrabold text-indigo-600 dark:text-indigo-300">
+                              🎧 Nghe lại {q11RecordedWords.length} bản thu phát âm Câu 11
+                            </summary>
+                            <div className="mt-2 space-y-1.5">
+                              {q11RecordedWords.map((w: any, wIdx: number) => (
+                                <div
+                                  key={w.wordId ?? wIdx}
+                                  className="flex flex-col sm:flex-row sm:items-center gap-1.5 p-2 rounded-lg bg-slate-500/5 border border-slate-300/40 dark:border-slate-700/60"
+                                >
+                                  <span className="font-bold text-[11px] min-w-[95px] shrink-0">
+                                    {wIdx + 1}. {w.word}
+                                    {w.recordedDurationSec ? ` (${w.recordedDurationSec}s)` : ''}
+                                  </span>
+                                  <audio
+                                    controls
+                                    playsInline
+                                    preload="none"
+                                    src={resolveMediaUrl(w.recordedAudioUrl)}
+                                    className="w-full h-8"
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
                       </div>
-                      <div className="flex items-center gap-3">
-                        <span className="font-black text-blue-600">
-                          {att.score} / {att.totalPoints ?? 100}đ
-                        </span>
-                        <span className={`text-[10px] ${textSecondary}`}>
-                          {Math.round((att.clientTimeMs || 0) / 1000)}s
-                        </span>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -297,9 +341,9 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({
                   });
                   if (!newPass) return;
                   try {
-                    const res = await fetch(`/api/admin/users/${inspectingUser.user.id}/reset-password`, {
+                    const res = await apiFetch(`/api/admin/users/${inspectingUser.user.id}/reset-password`, {
                       method: 'POST',
-                      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                      token,
                       body: JSON.stringify({ newPassword: newPass }),
                     });
                     const d = await res.json();
@@ -324,9 +368,9 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({
                   });
                   if (!confirmed) return;
                   try {
-                    const res = await fetch(`/api/admin/users/${inspectingUser.user.id}/reset-progress`, {
+                    const res = await apiFetch(`/api/admin/users/${inspectingUser.user.id}/reset-progress`, {
                       method: 'POST',
-                      headers: { Authorization: `Bearer ${token}` },
+                      token,
                     });
                     const d = await res.json();
                     showMessage(d.message || 'Đã reset tiến độ');
@@ -353,9 +397,9 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({
                   });
                   if (!confirmed) return;
                   try {
-                    const res = await fetch(`/api/admin/users/${inspectingUser.user.id}`, {
+                    const res = await apiFetch(`/api/admin/users/${inspectingUser.user.id}`, {
                       method: 'DELETE',
-                      headers: { Authorization: `Bearer ${token}` },
+                      token,
                     });
                     const d = await res.json();
                     showMessage(d.message || 'Đã xóa tài khoản');

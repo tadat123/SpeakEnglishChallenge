@@ -1,11 +1,35 @@
-import { PrismaClient } from '@prisma/client';
-import { DailyChallengeItem, QuestionItem } from '../seedData.js';
+import type { PrismaClient } from '@prisma/client';
+import type {
+  DailyChallengeItem,
+  EventPopupItem,
+  PushNotificationType,
+  QuestionItem,
+} from '@speak-right/shared';
+
+export type {
+  BulkImportQuestionRow,
+  ChallengeEventState,
+  DailyChallengeItem,
+  EventPopupItem,
+  PushNotificationType,
+  QuestionItem,
+  QuestionOption,
+  QuestionType,
+  WorkplaceWordItem,
+} from '@speak-right/shared';
+export {
+  calcChallengeMaxPoints,
+  computeCompositeLeaderboardScore,
+  getFillInBlankAnswerText,
+  isFillInBlankCorrect,
+  normalizeFillInBlankText,
+} from '@speak-right/shared';
 
 export interface UserRecord {
   id: string;
-  employeeId: string; // 8-digit GEN ID
+  employeeId: string;
   fullName: string;
-  email: string; // Personal email (No @samsung.com)
+  email: string;
   phone: string;
   department?: string;
   avatarUrl: string;
@@ -33,25 +57,6 @@ export interface UserDeviceRecord {
   isPwaInstalled?: boolean;
   createdAt: string;
   lastActiveAt: string;
-}
-
-export interface BulkImportQuestionRow {
-  dayNumber?: number | string;
-  orderIndex?: number | string;
-  questionType?: string;
-  categoryLabel?: string;
-  promptText: string;
-  statementText?: string;
-  targetWord?: string;
-  optionA?: string;
-  optionB?: string;
-  optionC?: string;
-  optionD?: string;
-  correctOptionId?: string;
-  explanation?: string;
-  points?: number | string;
-  promptAudioUrl?: string;
-  promptVideoUrl?: string;
 }
 
 export function parseDeviceFromUserAgent(ua = ''): {
@@ -94,7 +99,7 @@ export interface AttemptRecord {
   correctCount: number;
   wrongCount: number;
   timeSpentMs: number;
-  answersDetail: Record<string, any>;
+  answersDetail: Record<string, unknown>;
   startedAt: string;
   completedAt: string;
 }
@@ -113,11 +118,6 @@ export interface ActiveQuizSession {
   lastSyncedAt?: number;
   questionsSnapshot: QuestionItem[];
 }
-
-export type PushNotificationType =
-  | 'NEW_DAY_UNLOCKED'
-  | 'NEW_TOP_1'
-  | 'UNSTUDIED_REMINDER';
 
 export const ALLOWED_NOTIFICATION_TYPES = new Set<string>([
   'NEW_DAY_UNLOCKED',
@@ -144,6 +144,15 @@ export interface PwaPushSubscriptionRecord {
   lastNotifiedAt?: string | null;
 }
 
+export interface PushCampaignLogEntry {
+  recipientName: string;
+  employeeId: string;
+  sentAt: string;
+  orderIndex: number;
+  total: number;
+  status: 'SENT' | 'DELIVERED_LOCAL' | 'FAILED';
+}
+
 export interface PushCampaignRecord {
   id: string;
   type: PushNotificationType;
@@ -159,14 +168,7 @@ export interface PushCampaignRecord {
   status: 'QUEUED' | 'SENDING' | 'COMPLETED';
   createdAt: string;
   completedAt?: string | null;
-  recentLogs: {
-    recipientName: string;
-    employeeId: string;
-    sentAt: string;
-    orderIndex: number;
-    total: number;
-    status: 'SENT' | 'DELIVERED_LOCAL' | 'FAILED';
-  }[];
+  recentLogs: PushCampaignLogEntry[];
 }
 
 export interface InAppNotificationRecord {
@@ -182,17 +184,6 @@ export interface InAppNotificationRecord {
   body: string;
   targetUrl: string;
   deliveredAt: string;
-}
-
-export type ChallengeEventStatus = 'NOT_STARTED' | 'COUNTDOWN' | 'ACTIVE';
-
-export interface ChallengeEventState {
-  eventStatus: ChallengeEventStatus;
-  eventStartAt: string | null;
-  startDateLabel: string | null;
-  startFromDayNumber: number | null;
-  totalDays: number;
-  unlockedDaysCount: number;
 }
 
 export interface PushStaggerConfig {
@@ -212,27 +203,6 @@ export interface PushStaggerConfig {
   lastTop1UserId: string | null;
   notifiedUnlockedDays: number[];
   notifiedUnstudiedKeys: string[];
-}
-
-export interface EventPopupItem {
-  id: string;
-  orderIndex: number;
-  num: string;
-  titleA: string;
-  titleB?: string;
-  titleC: string;
-  desc: string;
-  img: string;
-  iconName?: string;
-  chips: string[];
-  note?: string;
-  more?: string[];
-  themeColor: 'amber' | 'blue' | 'purple' | 'emerald' | 'rose' | 'indigo';
-  actionType: 'expand' | 'daily' | 'link';
-  actionUrl?: string;
-  isVisible: boolean;
-  createdAt: string;
-  updatedAt: string;
 }
 
 export const DEFAULT_POPUP_EVENTS: EventPopupItem[] = [
@@ -318,80 +288,17 @@ export interface DatabaseShape {
   inAppNotifications?: InAppNotificationRecord[];
   pushConfig?: PushStaggerConfig;
   events?: EventPopupItem[];
-  activeSessions?: Record<string, ActiveQuizSession>;
 }
 
-const T_MAX = 9999999;
-
-export function computeCompositeLeaderboardScore(totalScore: number, totalTimeMs: number): number {
-  const totalSeconds = Math.min(T_MAX, Math.floor(totalTimeMs / 1000));
-  return totalScore * 10_000_000 + (T_MAX - totalSeconds);
-}
-
-/** Tính tổng điểm tối đa thực tế của danh sách câu hỏi trong một ngày */
-export function calcChallengeMaxPoints(questions?: Array<{ points?: number | null }>): number {
-  if (!Array.isArray(questions) || questions.length === 0) return 0;
-  return questions.reduce((sum, q) => sum + (Number(q?.points) > 0 ? Number(q.points) : 10), 0);
-}
-
-/** Chuẩn hóa chuỗi trả lời câu điền từ (không phân biệt HOA/thường, bỏ khoảng trắng & dấu câu thừa) */
-export function normalizeFillInBlankText(val: unknown): string {
-  return String(val ?? '')
-    .normalize('NFKC')
-    .trim()
-    .toLowerCase()
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/['’`´]/g, "'")
-    .replace(/[–—−]/g, '-')
-    .replace(/[.,!?;:]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/** Lấy từ đáp án chuẩn để hiển thị cho câu hỏi điền từ */
-export function getFillInBlankAnswerText(q: {
-  targetWord?: string | null;
-  correctOptionId?: string | null;
-}): string {
-  const target = String(q?.targetWord ?? '').trim();
-  if (target) return target;
-  return String(q?.correctOptionId ?? '').trim();
-}
-
-/** So sánh đáp án câu điền từ không phân biệt chữ HOA / chữ thường */
-export function isFillInBlankCorrect(
-  userAnswer: unknown,
-  q: { targetWord?: string | null; correctOptionId?: string | null }
-): boolean {
-  const userNorm = normalizeFillInBlankText(userAnswer);
-  if (!userNorm) return false;
-
-  const candidates = [q?.targetWord, q?.correctOptionId]
-    .map((c) => String(c ?? '').trim())
-    .filter(Boolean)
-    .flatMap((c) => c.split('/').map((part) => normalizeFillInBlankText(part)))
-    .filter(Boolean);
-
-  for (const expectedNorm of candidates) {
-    if (userNorm === expectedNorm) return true;
-    const userCompact = userNorm.replace(/[.\s-]/g, '');
-    const expectedCompact = expectedNorm.replace(/[.\s-]/g, '');
-    if (expectedCompact.length >= 2 && userCompact === expectedCompact) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Interface ngữ cảnh dùng chung cho các module con của DataStore */
 export interface StoreContext {
   getData: () => DatabaseShape;
   getPrisma: () => PrismaClient | null;
-  reloadIfChanged: () => void;
   save: () => void;
+  saveAndWait: () => Promise<void>;
   ensurePushState: (parsed: DatabaseShape) => DatabaseShape;
-  activeSessions: Map<string, ActiveQuizSession>;
   forceLockedDays: Map<number, number>;
   getLastNotificationTimestamp: () => number;
   setLastNotificationTimestamp: (ts: number) => void;
+  getStateVersion: () => number;
+  setStateVersion: (version: number) => void;
 }

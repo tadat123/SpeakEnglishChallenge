@@ -24,6 +24,9 @@ interface AuthLoginRegisterViewsProps {
   setShowPassword: (val: boolean) => void;
   hasSamsungWarning: boolean;
   pwdCriteria: PasswordCriteria;
+  agreedTerms: boolean;
+  setAgreedTerms: (val: boolean) => void;
+  onOpenTerms: () => void;
   loading: boolean;
   setErrorMsg: (msg: string) => void;
   setSuccessMsg: (msg: string) => void;
@@ -51,6 +54,9 @@ export const AuthLoginRegisterViews: React.FC<AuthLoginRegisterViewsProps> = ({
   setShowPassword,
   hasSamsungWarning,
   pwdCriteria,
+  agreedTerms,
+  setAgreedTerms,
+  onOpenTerms,
   loading,
   setErrorMsg,
   setSuccessMsg,
@@ -221,6 +227,82 @@ export const AuthLoginRegisterViews: React.FC<AuthLoginRegisterViewsProps> = ({
         </div>
 
         <PasswordStrengthMeter criteria={pwdCriteria} lang={lang} darkMode={darkMode} />
+      </div>
+
+      {/* Đồng ý Chính sách & Điều khoản sử dụng */}
+      <div
+        className={`p-3 rounded-2xl border flex items-start gap-2.5 transition ${
+          agreedTerms
+            ? darkMode
+              ? 'bg-blue-950/35 border-blue-700/70'
+              : 'bg-blue-50/70 border-blue-200'
+            : darkMode
+            ? 'bg-slate-800/70 border-slate-700'
+            : 'bg-slate-50/90 border-slate-200'
+        }`}
+      >
+        <input
+          id="register-agree-terms"
+          type="checkbox"
+          checked={agreedTerms}
+          onChange={(e) => {
+            setAgreedTerms(e.target.checked);
+            if (e.target.checked) setErrorMsg('');
+          }}
+          className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0 accent-blue-600"
+        />
+        <label
+          htmlFor="register-agree-terms"
+          className={`text-xs leading-relaxed cursor-pointer select-none ${
+            darkMode ? 'text-slate-200' : 'text-slate-700'
+          }`}
+        >
+          {lang === 'en' ? (
+            <>
+              I agree to the{' '}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenTerms();
+                }}
+                className="font-extrabold text-blue-600 dark:text-blue-400 underline underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300"
+              >
+                Privacy Policy &amp; Terms of Use
+              </button>
+              .
+            </>
+          ) : lang === 'ko' ? (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenTerms();
+                }}
+                className="font-extrabold text-blue-600 dark:text-blue-400 underline underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300"
+              >
+                개인정보 처리방침 및 이용약관
+              </button>
+              에 동의합니다.
+            </>
+          ) : (
+            <>
+              Tôi đồng ý với các{' '}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenTerms();
+                }}
+                className="font-extrabold text-blue-600 dark:text-blue-400 underline underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300"
+              >
+                Chính sách &amp; Điều khoản sử dụng
+              </button>
+              .
+            </>
+          )}
+        </label>
       </div>
 
       {!hasSamsungWarning && (

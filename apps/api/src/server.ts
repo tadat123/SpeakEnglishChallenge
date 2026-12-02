@@ -4,10 +4,12 @@ import path from 'path';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import jwt from '@fastify/jwt';
+import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import helmet from '@fastify/helmet';
 import { store } from './services/store.js';
 import { pushService } from './services/pushNotification.js';
+import { redisService } from './services/redisClient.js';
 import {
   ddosAndBotProtection,
   resolveClientIp,
@@ -20,7 +22,21 @@ import { registerAdminUsersSecurityRoutes } from './routes/adminUsersSecurityRou
 import { registerAdminChallengeRoutes } from './routes/adminChallengeRoutes.js';
 import { registerPushAndEventRoutes } from './routes/pushAndEventRoutes.js';
 
+const DEFAULT_DEV_JWT_SECRET = 'speak-right-2026-super-secret-jwt-key';
+const resolvedJwtSecret = process.env.JWT_SECRET || DEFAULT_DEV_JWT_SECRET;
+if (
+  process.env.NODE_ENV === 'production' &&
+  (!process.env.JWT_SECRET || process.env.JWT_SECRET === DEFAULT_DEV_JWT_SECRET)
+) {
+  console.warn(
+    '[SECURITY WARNING] JWT_SECRET đang dùng khóa mặc định trên Production! Hãy cấu hình JWT_SECRET riêng trong .env.'
+  );
+}
+
 const resolveUploadsDir = () => {
+  if (process.env.UPLOADS_DIR) {
+    return path.resolve(process.env.UPLOADS_DIR);
+  }
   const fromRepoRoot = path.resolve(process.cwd(), 'apps', 'api', 'data', 'uploads');
   if (fs.existsSync(path.resolve(process.cwd(), 'apps', 'api'))) {
     return fromRepoRoot;
@@ -82,57 +98,43 @@ await app.register(cors, {
   maxAge: 86400,
 });
 
+await app.register(multipart, {
+  limits: {
+    fileSize: 35 * 1024 * 1024,
+    files: 1,
+  },
+});
+
 await app.register(jwt, {
-  secret: process.env.JWT_SECRET || 'speak-right-2026-super-secret-jwt-key',
+  secret: resolvedJwtSecret,
 });
 
 await app.register(rateLimit, {
   global: true,
   max: 1500,
   timeWindow: '1 minute',
+  redis: redisService.getRawClient() || undefined,
   keyGenerator: (request) => resolveClientIp(request),
-  errorResponseBuilder: (_request, context) => {
-    return {
-      statusCode: 429,
-      error: 'TOO_MANY_REQUESTS',
-      message: `Quá giới hạn tần suất yêu cầu (${context.max} lượt / ${context.after}). Vui lòng chậm lại!`,
-      retryAfter: context.ttl,
-    };
-  },
+  errorResponseBuilder: (_request, context) => ({
+    statusCode: 429,
+    error: 'TOO_MANY_REQUESTS',
+    message: `Quá giới hạn tần suất yêu cầu (${context.max} lượt / ${context.after}). Vui lòng chậm lại!`,
+    retryAfter: context.ttl,
+  }),
 });
 
 app.addHook('onRequest', ddosAndBotProtection);
 app.addHook('preHandler', sqlInjectionGuard);
 
-// Đồng bộ trạng thái tức thì từ PostgreSQL giữa các container api-1, api-2, api-3 (100% Database Mode)
-app.addHook('preHandler', async (request) => {
-  if (
-    request.url.startsWith('/api/admin') ||
-    request.url.startsWith('/api/event-status') ||
-    request.url.startsWith('/api/public/today') ||
-    request.method !== 'GET'
-  ) {
-    await store.checkPostgresVersion();
-  }
-});
-
-// Đảm bảo mọi lệnh ghi (POST/PUT/PATCH/DELETE) đã commit xong vào PostgreSQL trước khi trả HTTP response
-app.addHook('onSend', async (request, _reply, payload) => {
-  if (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH' || request.method === 'DELETE') {
-    await store.waitForPendingWrites();
-  }
-  return payload;
-});
-
-app.decorate('authenticate', async (request: any, reply: any) => {
+app.decorate('authenticate', async (request, reply) => {
   try {
     await request.jwtVerify();
   } catch {
-    reply.status(401).send({ message: 'Phiên đăng nhập hết hạn hoặc không hợp lệ.' });
+    return reply.status(401).send({ message: 'Phiên đăng nhập hết hạn hoặc không hợp lệ.' });
   }
 });
 
-app.decorate('requireAdmin', async (request: any, reply: any) => {
+app.decorate('requireAdmin', async (request, reply) => {
   try {
     await request.jwtVerify();
     if (request.user?.role !== 'ADMIN') {
@@ -145,10 +147,57 @@ app.decorate('requireAdmin', async (request: any, reply: any) => {
   }
 });
 
-app.get('/api/uploads/:filename', async (request: any, reply) => {
+function sendMediaFileWithRange(
+  request: { headers: Record<string, unknown> },
+  reply: any,
+  filePath: string,
+  contentType: string
+) {
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const rangeHeader = typeof request.headers.range === 'string' ? request.headers.range : '';
+
+  reply.header('Accept-Ranges', 'bytes');
+  reply.header('Content-Type', contentType);
+  reply.header('Access-Control-Allow-Origin', '*');
+  reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+  reply.header('X-Content-Type-Options', 'nosniff');
+  reply.header(
+    'Content-Security-Policy',
+    "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'none'; script-src 'none'; sandbox"
+  );
+  reply.header('Cache-Control', 'public, max-age=86400');
+
+  if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+    const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
+    const start = rawStart ? parseInt(rawStart, 10) : 0;
+    const end = rawEnd ? parseInt(rawEnd, 10) : fileSize - 1;
+    if (
+      Number.isNaN(start) ||
+      Number.isNaN(end) ||
+      start < 0 ||
+      start >= fileSize ||
+      end < start
+    ) {
+      reply.header('Content-Range', `bytes */${fileSize}`);
+      return reply.status(416).send();
+    }
+    const clampedEnd = Math.min(end, fileSize - 1);
+    const chunkSize = clampedEnd - start + 1;
+    reply.status(206);
+    reply.header('Content-Range', `bytes ${start}-${clampedEnd}/${fileSize}`);
+    reply.header('Content-Length', chunkSize);
+    return reply.send(fs.createReadStream(filePath, { start, end: clampedEnd }));
+  }
+
+  reply.header('Content-Length', fileSize);
+  return reply.send(fs.createReadStream(filePath));
+}
+
+app.get<{ Params: { filename: string } }>('/api/uploads/:filename', async (request, reply) => {
   const filename = path.basename(request.params.filename);
   const filePath = path.join(UPLOADS_DIR, filename);
-  if (!fs.existsSync(filePath)) {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
     return reply.status(404).send({ message: 'Không tìm thấy file media.' });
   }
   const ext = path.extname(filename).toLowerCase();
@@ -158,7 +207,6 @@ app.get('/api/uploads/:filename', async (request: any, reply) => {
     '.png': 'image/png',
     '.gif': 'image/gif',
     '.webp': 'image/webp',
-    '.svg': 'image/svg+xml',
     '.avif': 'image/avif',
     '.mp3': 'audio/mpeg',
     '.wav': 'audio/wav',
@@ -167,61 +215,81 @@ app.get('/api/uploads/:filename', async (request: any, reply) => {
     '.mp4': 'video/mp4',
     '.webm': 'video/webm',
   };
-  reply.header('Content-Type', mimeMap[ext] || 'application/octet-stream');
-  reply.header('Access-Control-Allow-Origin', '*');
-  reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
-  reply.header('Cache-Control', 'public, max-age=86400');
-  return reply.send(fs.createReadStream(filePath));
+  return sendMediaFileWithRange(request, reply, filePath, mimeMap[ext] || 'application/octet-stream');
 });
 
-const SERVER_BOOT_TIME = new Date().toISOString();
-const API_VERSION = '1.0.1';
+app.get<{ Params: { dayDir: string; filename: string } }>(
+  '/api/uploads/q11-recordings/:dayDir/:filename',
+  async (request, reply) => {
+    const dayDir = path.basename(request.params.dayDir || '');
+    const filename = path.basename(request.params.filename || '');
+    if (!/^day-\d{1,3}$/.test(dayDir) || !filename) {
+      return reply.status(400).send({ message: 'Đường dẫn bản thu âm không hợp lệ.' });
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const audioMimeMap: Record<string, string> = {
+      '.webm': 'audio/webm',
+      '.mp4': 'audio/mp4',
+      '.m4a': 'audio/mp4',
+      '.ogg': 'audio/ogg',
+      '.wav': 'audio/wav',
+      '.mp3': 'audio/mpeg',
+    };
+    const contentType = audioMimeMap[ext];
+    if (!contentType) {
+      return reply.status(400).send({ message: 'Định dạng file âm thanh không được hỗ trợ.' });
+    }
+    const filePath = path.join(UPLOADS_DIR, 'q11-recordings', dayDir, filename);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return reply.status(404).send({ message: 'Không tìm thấy bản thu âm.' });
+    }
+    return sendMediaFileWithRange(request, reply, filePath, contentType);
+  }
+);
+
+const API_VERSION = '2.0.0';
 
 app.get('/api/health', async () => ({
   status: 'ok',
   version: API_VERSION,
+  apiVersion: API_VERSION,
   service: 'Speak Right Daily Challenge 2026 API',
   instance: process.env.INSTANCE_ID || 'local-node-1',
-  serverBootTime: SERVER_BOOT_TIME,
-  dbMtime: store.getLastMtime(),
+  stateVersion: store.getStateVersion(),
+  redis: await redisService.pingRedis(),
   timestamp: new Date().toISOString(),
 }));
 
-app.get('/api/public/version', async (_request, reply: any) => {
-  reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-  const latestDay = store.getLatestUnlockedChallenge();
-  return {
-    version: API_VERSION,
-    instance: process.env.INSTANCE_ID || 'local-node-1',
-    serverBootTime: SERVER_BOOT_TIME,
-    dbMtime: store.getLastMtime(),
-    latestUnlockedDay: latestDay ? latestDay.dayNumber : 1,
-    timestamp: new Date().toISOString(),
-  };
-});
-
 registerAuthRoutes(app);
-registerChallengeRoutes(app);
+registerChallengeRoutes(app, UPLOADS_DIR);
 registerAdminUsersSecurityRoutes(app);
 registerAdminChallengeRoutes(app, UPLOADS_DIR);
-registerPushAndEventRoutes(app, SERVER_BOOT_TIME);
+registerPushAndEventRoutes(app, API_VERSION);
 
-const isCronLeader =
-  process.env.IS_CRON_LEADER !== 'false' &&
-  (process.env.IS_CRON_LEADER === 'true' ||
-    process.env.INSTANCE_ID === 'api-1' ||
-    !process.env.INSTANCE_ID);
-
-if (isCronLeader) {
+if (process.env.IS_CRON_LEADER !== 'false' || redisService.isEnabled()) {
   console.log(
-    `[Push Scheduler] 👑 Instance [${process.env.INSTANCE_ID || 'standalone'}] là CRON LEADER -> Khởi động bộ lập lịch thông báo tự động (07:00 TOP 1 & Bài mới, 19:00 Khen ngợi, 21:00 Cảnh báo chưa làm bài).`
+    `[Push Scheduler] Khởi động bộ lập lịch thông báo (${process.env.INSTANCE_ID || 'standalone'}, Redis lock=${redisService.isEnabled()})`
   );
   pushService.startAutoScheduler();
-} else {
-  console.log(
-    `[Push Scheduler] 🛡️ Instance [${process.env.INSTANCE_ID}] là WORKER REPLICA -> Bỏ qua lập lịch tự động để tránh gửi lặp thông báo qua các server.`
-  );
 }
+
+let shuttingDown = false;
+async function gracefulShutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Shutdown] Nhận tín hiệu ${signal}, đang đóng kết nối an toàn...`);
+  pushService.stopAutoScheduler();
+  try {
+    await app.close();
+  } catch {
+    // ignore
+  }
+  await store.close();
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
 
 const port = Number(process.env.PORT || 4000);
 app.listen({ port, host: '0.0.0.0' }, (err, address) => {

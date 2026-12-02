@@ -1,7 +1,10 @@
 // Quản lý cài đặt PWA, đăng ký Service Worker & Web Push Notification
+import { apiFetch } from './apiClient';
 
 const PWA_INSTALLED_KEY = 'sr_pwa_installed_v1';
 const PWA_DEVICE_ID_KEY = 'sr_pwa_device_id_v1';
+const PUSH_SYNCED_ENDPOINT_KEY = 'sr_pwa_push_endpoint_v1';
+const PUSH_SYNCED_VAPID_KEY = 'sr_pwa_vapid_pub_v1';
 
 export function getOrCreatePwaDeviceId(): string {
   let id = localStorage.getItem(PWA_DEVICE_ID_KEY);
@@ -29,7 +32,7 @@ export function isRunningStandalonePwa(): boolean {
   return localStorage.getItem(PWA_INSTALLED_KEY) === 'true';
 }
 
-export function markPwaAsInstalled() {
+function markPwaAsInstalled() {
   localStorage.setItem(PWA_INSTALLED_KEY, 'true');
 }
 
@@ -42,6 +45,96 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
+}
+
+function uint8ArrayEquals(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function ensureRealPushSubscription(): Promise<PushSubscriptionJSON | null> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+
+  await registerPwaServiceWorker();
+
+  // Đợi Service Worker thực sự ở trạng thái active trước khi gọi pushManager.subscribe
+  let readyReg = await Promise.race([
+    navigator.serviceWorker.ready.catch(() => null),
+    new Promise<ServiceWorkerRegistration | null>((resolve) =>
+      setTimeout(() => resolve(null), 8000)
+    ),
+  ]);
+
+  if (!readyReg) {
+    const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined);
+    if (reg?.active) {
+      readyReg = reg;
+    }
+  }
+
+  if (!readyReg || !('pushManager' in readyReg)) {
+    return null;
+  }
+
+  const keyRes = await apiFetch('/api/push/vapid-public-key', { cache: 'no-store' });
+  if (!keyRes.ok) {
+    return null;
+  }
+  const { publicKey } = await keyRes.json();
+  if (!publicKey || typeof publicKey !== 'string') {
+    return null;
+  }
+
+  const expectedServerKey = urlBase64ToUint8Array(publicKey);
+  let sub = await readyReg.pushManager.getSubscription();
+
+  if (sub) {
+    let needsResubscribe = sub.endpoint.includes('speakright.local');
+
+    if (!needsResubscribe) {
+      const existingAppKey = sub.options?.applicationServerKey;
+      if (existingAppKey) {
+        const existingBytes = new Uint8Array(existingAppKey);
+        if (!uint8ArrayEquals(existingBytes, expectedServerKey)) {
+          needsResubscribe = true;
+        }
+      } else {
+        try {
+          const syncedVapid = localStorage.getItem(PUSH_SYNCED_VAPID_KEY);
+          if (syncedVapid && syncedVapid !== publicKey) {
+            needsResubscribe = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (needsResubscribe) {
+      await sub.unsubscribe().catch(() => {});
+      sub = null;
+    }
+  }
+
+  if (!sub) {
+    sub = await readyReg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: expectedServerKey as any,
+    });
+  }
+
+  try {
+    localStorage.setItem(PUSH_SYNCED_VAPID_KEY, publicKey);
+  } catch {
+    // ignore
+  }
+
+  return sub ? sub.toJSON() : null;
 }
 
 type UpdateCallback = (hasUpdate: boolean, details?: { current?: string; latest?: string }) => void;
@@ -241,47 +334,33 @@ export async function syncAndSubscribePwaPush(options: {
 
   if (registration && 'pushManager' in registration && permission === 'granted') {
     try {
-      let sub = await registration.pushManager.getSubscription();
-      if (!sub) {
-        const keyRes = await fetch('/api/push/vapid-public-key');
-        if (keyRes.ok) {
-          const { publicKey } = await keyRes.json();
-          if (publicKey) {
-            const convertedKey = urlBase64ToUint8Array(publicKey);
-            sub = await registration.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: convertedKey as any,
-            });
-          }
-        }
-      }
-      if (sub) {
-        pushSubscriptionJson = sub.toJSON();
-      }
+      pushSubscriptionJson = await ensureRealPushSubscription();
     } catch (err) {
-      console.warn('Fallback sang đồng bộ Push PWA nội bộ:', err);
+      console.warn('[Web Push] Không tạo được Push Subscription thật:', err);
     }
   }
 
   const deviceId = getOrCreatePwaDeviceId();
-  const fallbackEndpoint = `https://pwa-client.speakright.local/device/${user?.employeeId || deviceId}`;
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  // Không có Push Subscription thật (FCM / Apple / Mozilla) => KHÔNG đăng ký endpoint giả lập.
+  // Endpoint giả lập chỉ nhận được thông báo khi đang mở app (polling), tắt màn hình sẽ không nổ.
+  if (!pushSubscriptionJson?.endpoint || !pushSubscriptionJson?.keys?.p256dh) {
+    return {
+      ok: false,
+      permission,
+      message:
+        permission === 'granted'
+          ? 'Thiết bị/trình duyệt này chưa hỗ trợ thông báo nền. Trên iPhone/iPad hãy "Thêm vào MH chính" rồi mở từ icon.'
+          : 'Chưa được cấp quyền thông báo.',
+    };
   }
 
   try {
-    const res = await fetch('/api/push/subscribe', {
+    const res = await apiFetch('/api/push/subscribe', {
       method: 'POST',
-      headers,
+      token,
       body: JSON.stringify({
-        subscription: pushSubscriptionJson || {
-          endpoint: fallbackEndpoint,
-          keys: { p256dh: `pwa_${deviceId}`, auth: `auth_${deviceId}` },
-        },
+        subscription: pushSubscriptionJson,
         deviceId,
         employeeId: user?.employeeId || null,
         fullName: user?.fullName || null,
@@ -292,6 +371,11 @@ export async function syncAndSubscribePwaPush(options: {
 
     if (res.ok) {
       markPwaAsInstalled();
+      try {
+        localStorage.setItem(PUSH_SYNCED_ENDPOINT_KEY, pushSubscriptionJson.endpoint);
+      } catch {
+        // ignore
+      }
       return {
         ok: true,
         permission,
@@ -318,11 +402,14 @@ export async function unsubscribePwaPush(token?: string | null): Promise<void> {
       const sub = await reg?.pushManager?.getSubscription().catch(() => null);
       if (sub?.endpoint) endpoint = sub.endpoint;
     }
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    await fetch('/api/push/unsubscribe', {
+    try {
+      localStorage.removeItem(PUSH_SYNCED_ENDPOINT_KEY);
+    } catch {
+      // ignore
+    }
+    await apiFetch('/api/push/unsubscribe', {
       method: 'POST',
-      headers,
+      token,
       body: JSON.stringify({ endpoint, deviceId }),
     }).catch(() => {});
   } catch {
@@ -365,64 +452,5 @@ export async function triggerLocalServiceWorkerNotification(payload: {
     });
   } catch {
     // ignore
-  }
-}
-
-export async function sendTestNativeNotification(): Promise<{ ok: boolean; message: string }> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
-    return { ok: false, message: 'Trình duyệt này không hỗ trợ thông báo đẩy ngoài app.' };
-  }
-
-  if (Notification.permission !== 'granted') {
-    let perm: NotificationPermission = 'default';
-    try {
-      perm = await Notification.requestPermission();
-    } catch {
-      // ignore
-    }
-    if (perm !== 'granted') {
-      return {
-        ok: false,
-        message: 'Bạn chưa cấp quyền "Cho phép thông báo". Vui lòng bấm Cho phép để nhận thông báo ngoài màn hình!',
-      };
-    }
-  }
-
-  try {
-    const reg = await registerPwaServiceWorker();
-    const testPayload = {
-      title: '🔔 SPEAK RIGHT 2026',
-      body: '🎉 Kiểm tra thành công! Thông báo đã xuất hiện ngoài màn hình (Lock screen / Khay hệ thống) của bạn!',
-      targetUrl: './#challenges',
-      type: 'TEST_NOTIFICATION',
-      tag: `sr-test-${Date.now()}`,
-    };
-
-    if (reg && reg.active) {
-      reg.active.postMessage({
-        type: 'SHOW_NATIVE_PWA_NOTIFICATION',
-        payload: testPayload,
-      });
-      return { ok: true, message: 'Đã gửi thông báo ra ngoài màn hình thành công!' };
-    }
-
-    if (reg && 'showNotification' in reg) {
-      await reg.showNotification(testPayload.title, {
-        body: testPayload.body,
-        icon: './logo.png',
-        badge: './logo.png',
-        tag: testPayload.tag,
-        data: { url: testPayload.targetUrl },
-      });
-      return { ok: true, message: 'Đã gửi thông báo ra ngoài màn hình thành công!' };
-    }
-
-    new Notification(testPayload.title, {
-      body: testPayload.body,
-      icon: './logo.png',
-    });
-    return { ok: true, message: 'Đã gửi thông báo ra ngoài màn hình thành công!' };
-  } catch (err: any) {
-    return { ok: false, message: `Lỗi kích hoạt thông báo: ${err?.message || err}` };
   }
 }

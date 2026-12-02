@@ -9,17 +9,20 @@
     "start": "node dist/server.js",
     "db:push": "node -e \"if(process.env.DIRECT_URL) process.env.DATABASE_URL=process.env.DIRECT_URL; const r = require('child_process').spawnSync('npx', ['prisma', 'db', 'push', '--accept-data-loss'], {stdio: 'inherit', env: process.env, shell: true}); process.exit(r.status || 0);\"",
     "db:seed": "tsx prisma/seed.ts",
-    "db:reset-fresh": "node scripts/reset-fresh.mjs"
+    "db:reset-fresh": "tsx scripts/reset-fresh.ts"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.1",
     "@fastify/helmet": "11.1.1",
     "@fastify/jwt": "^8.0.1",
+    "@fastify/multipart": "^8.3.1",
     "@fastify/rate-limit": "^9.1.0",
     "@prisma/client": "^5.20.0",
+    "@speak-right/shared": "*",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.4.5",
     "fastify": "^4.28.1",
+    "ioredis": "^5.4.1",
     "nodemailer": "^6.9.15",
     "web-push": "^3.6.7",
     "zod": "^3.23.8"

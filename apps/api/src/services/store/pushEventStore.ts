@@ -1,11 +1,12 @@
 import crypto from 'crypto';
+import type { DailyChallengeItem } from '@speak-right/shared';
 import {
   ALLOWED_NOTIFICATION_TYPES,
   DEFAULT_POPUP_EVENTS,
   EventPopupItem,
   InAppNotificationRecord,
+  PushCampaignLogEntry,
   PushCampaignRecord,
-  PushNotificationType,
   PushStaggerConfig,
   PwaPushSubscriptionRecord,
   StoreContext,
@@ -13,38 +14,67 @@ import {
   UserRecord,
   parseDeviceFromUserAgent,
 } from './storeTypes.js';
-import { DailyChallengeItem } from '../seedData.js';
 import { isDayUnlocked } from './challengeStore.js';
 
+const campaignLogsMap = new Map<string, PushCampaignLogEntry[]>();
+
 export function getPushConfig(ctx: StoreContext): PushStaggerConfig {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   if (!data.pushConfig) ctx.ensurePushState(data);
   return data.pushConfig!;
 }
 
-export function updatePushConfig(
+export async function updatePushConfig(
   ctx: StoreContext,
   patch: Partial<PushStaggerConfig>
-): PushStaggerConfig {
-  ctx.reloadIfChanged();
+): Promise<PushStaggerConfig> {
   const data = ctx.getData();
   const current = getPushConfig(ctx);
   data.pushConfig = { ...current, ...patch };
-  ctx.save();
+  await ctx.saveAndWait();
   return data.pushConfig;
 }
 
-export function getPwaSubscriptions(
+export async function getPwaSubscriptions(
   ctx: StoreContext,
   onlyInstalledPwa = true
-): PwaPushSubscriptionRecord[] {
-  ctx.reloadIfChanged();
-  const list = ctx.getData().pwaSubscriptions || [];
+): Promise<PwaPushSubscriptionRecord[]> {
+  const prisma = ctx.getPrisma();
+  if (prisma) {
+    try {
+      const rows = await prisma.pwaPushSubscription.findMany({
+        where: {
+          userId: { not: null },
+          endpoint: { not: { contains: 'speakright.local' } },
+          ...(onlyInstalledPwa ? { isPwaInstalled: true } : {}),
+        },
+        orderBy: { updatedAt: 'desc' },
+      });
+      return rows.map((r) => ({
+        id: r.id,
+        endpoint: r.endpoint,
+        keys: { p256dh: r.p256dh, auth: r.auth },
+        userId: r.userId,
+        employeeId: r.employeeId,
+        fullName: r.fullName,
+        isPwaInstalled: r.isPwaInstalled,
+        isSimulated: false,
+        userAgent: r.userAgent || 'PWA Client',
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+        lastNotifiedAt: r.lastNotifiedAt ? r.lastNotifiedAt.toISOString() : null,
+      }));
+    } catch (err: any) {
+      console.warn('[PWA Sub Read Warning]:', err?.message || err);
+    }
+  }
+  const list = (ctx.getData().pwaSubscriptions || []).filter(
+    (s) => Boolean(s.userId) && !s.endpoint.includes('speakright.local')
+  );
   return onlyInstalledPwa ? list.filter((s) => s.isPwaInstalled) : list;
 }
 
-export function upsertPwaSubscription(
+export async function upsertPwaSubscription(
   ctx: StoreContext,
   input: {
     endpoint: string;
@@ -56,13 +86,80 @@ export function upsertPwaSubscription(
     isPwaInstalled?: boolean;
     userAgent?: string;
   }
-): PwaPushSubscriptionRecord {
-  ctx.reloadIfChanged();
+): Promise<PwaPushSubscriptionRecord> {
   const data = ctx.getData();
-  if (!data.pwaSubscriptions) data.pwaSubscriptions = [];
-  data.pwaSubscriptions = data.pwaSubscriptions.filter((s) => Boolean(s.userId));
+  const prisma = ctx.getPrisma();
+  const nowIso = new Date().toISOString();
 
-  const now = new Date().toISOString();
+  if (prisma) {
+    let resolvedEmployeeId = input.employeeId || null;
+    let resolvedFullName = input.fullName || null;
+    if (input.userId && (!resolvedEmployeeId || !resolvedFullName)) {
+      const u = await prisma.user.findUnique({
+        where: { id: input.userId },
+        select: { employeeId: true, fullName: true },
+      });
+      resolvedEmployeeId = resolvedEmployeeId || u?.employeeId || null;
+      resolvedFullName = resolvedFullName || u?.fullName || null;
+    }
+
+    const row = await prisma.pwaPushSubscription.upsert({
+      where: { endpoint: input.endpoint },
+      update: {
+        ...(input.keys?.p256dh ? { p256dh: input.keys.p256dh } : {}),
+        ...(input.keys?.auth ? { auth: input.keys.auth } : {}),
+        ...(input.userId !== undefined ? { userId: input.userId } : {}),
+        employeeId: resolvedEmployeeId,
+        fullName: resolvedFullName,
+        isPwaInstalled: input.isPwaInstalled ?? true,
+        ...(input.userAgent ? { userAgent: input.userAgent } : {}),
+      },
+      create: {
+        id: `pwa-${crypto.randomUUID().slice(0, 8)}`,
+        endpoint: input.endpoint,
+        p256dh: input.keys?.p256dh || '',
+        auth: input.keys?.auth || '',
+        userId: input.userId || null,
+        employeeId: resolvedEmployeeId,
+        fullName: resolvedFullName,
+        isPwaInstalled: input.isPwaInstalled ?? true,
+        userAgent: input.userAgent || 'PWA Client',
+      },
+    });
+
+    if (input.userId) {
+      await prisma.pwaPushSubscription
+        .deleteMany({
+          where: {
+            userId: input.userId,
+            endpoint: { contains: 'speakright.local' },
+          },
+        })
+        .catch(() => {});
+    }
+
+    return {
+      id: row.id,
+      endpoint: row.endpoint,
+      keys: { p256dh: row.p256dh, auth: row.auth },
+      userId: row.userId,
+      deviceId: input.deviceId || null,
+      employeeId: row.employeeId,
+      fullName: row.fullName,
+      isPwaInstalled: row.isPwaInstalled,
+      isSimulated: row.endpoint.includes('speakright.local'),
+      userAgent: row.userAgent || 'PWA Client',
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+      lastNotifiedAt: row.lastNotifiedAt ? row.lastNotifiedAt.toISOString() : null,
+    };
+  }
+
+  if (!data.pwaSubscriptions) data.pwaSubscriptions = [];
+  data.pwaSubscriptions = data.pwaSubscriptions.filter(
+    (s) => Boolean(s.userId) && !s.endpoint.includes('speakright.local')
+  );
+
   const userObj = input.userId ? data.users.find((u) => u.id === input.userId) : undefined;
   const resolvedEmployeeId = input.employeeId || userObj?.employeeId || null;
   const resolvedFullName = input.fullName || userObj?.fullName || null;
@@ -87,8 +184,7 @@ export function upsertPwaSubscription(
     target.isPwaInstalled = input.isPwaInstalled ?? true;
     target.isSimulated = input.endpoint.includes('speakright.local');
     if (input.userAgent) target.userAgent = input.userAgent;
-    target.updatedAt = now;
-    ctx.save();
+    target.updatedAt = nowIso;
     return target;
   }
 
@@ -103,36 +199,57 @@ export function upsertPwaSubscription(
     isPwaInstalled: input.isPwaInstalled ?? true,
     isSimulated: input.endpoint.includes('speakright.local'),
     userAgent: input.userAgent || 'PWA Client',
-    createdAt: now,
-    updatedAt: now,
+    createdAt: nowIso,
+    updatedAt: nowIso,
     lastNotifiedAt: null,
   };
 
   data.pwaSubscriptions.push(created);
-  ctx.save();
   return created;
 }
 
-export function removePwaSubscription(ctx: StoreContext, endpoint: string): boolean {
-  ctx.reloadIfChanged();
+export async function removePwaSubscription(
+  ctx: StoreContext,
+  endpoint: string
+): Promise<boolean> {
+  const prisma = ctx.getPrisma();
+  if (prisma) {
+    try {
+      const res = await prisma.pwaPushSubscription.deleteMany({ where: { endpoint } });
+      return res.count > 0;
+    } catch {
+      return false;
+    }
+  }
   const data = ctx.getData();
   if (!data.pwaSubscriptions) return false;
   const before = data.pwaSubscriptions.length;
   data.pwaSubscriptions = data.pwaSubscriptions.filter((s) => s.endpoint !== endpoint);
-  if (data.pwaSubscriptions.length !== before) {
-    ctx.save();
-    return true;
-  }
-  return false;
+  return data.pwaSubscriptions.length !== before;
 }
 
-export function unbindDeviceSubscriptions(
+export async function unbindDeviceSubscriptions(
   ctx: StoreContext,
   userId?: string | null,
   endpoint?: string | null,
   deviceId?: string | null
-): number {
-  ctx.reloadIfChanged();
+): Promise<number> {
+  const prisma = ctx.getPrisma();
+  if (prisma) {
+    try {
+      const orConds: Array<Record<string, unknown>> = [];
+      if (endpoint) orConds.push({ endpoint });
+      if (userId && deviceId) {
+        orConds.push({ userId, endpoint: { contains: deviceId } });
+      }
+      if (orConds.length === 0) return 0;
+      const res = await prisma.pwaPushSubscription.deleteMany({ where: { OR: orConds } });
+      return res.count;
+    } catch {
+      return 0;
+    }
+  }
+
   const data = ctx.getData();
   if (!data.pwaSubscriptions || data.pwaSubscriptions.length === 0) return 0;
   const before = data.pwaSubscriptions.length;
@@ -143,9 +260,7 @@ export function unbindDeviceSubscriptions(
     const matchUserDevice = Boolean(userId && s.userId === userId && (matchEndpoint || matchDevice));
     return !(matchEndpoint || matchUserDevice || (matchDevice && !userId));
   });
-  const removed = before - data.pwaSubscriptions.length;
-  if (removed > 0) ctx.save();
-  return removed;
+  return before - data.pwaSubscriptions.length;
 }
 
 export function getLatestUnlockedChallenge(ctx: StoreContext): DailyChallengeItem {
@@ -156,11 +271,89 @@ export function getLatestUnlockedChallenge(ctx: StoreContext): DailyChallengeIte
   return unlocked[0] || data.challenges[0];
 }
 
-export function getUnstudiedAccountsWithPwa(ctx: StoreContext) {
-  const data = ctx.getData();
+export async function getUnstudiedAccountsWithPwa(ctx: StoreContext) {
   const targetDay = getLatestUnlockedChallenge(ctx);
-  const pwaSubs = getPwaSubscriptions(ctx, true);
+  const pwaSubs = await getPwaSubscriptions(ctx, true);
+  const subsByUser = new Map<string, PwaPushSubscriptionRecord[]>();
+  for (const s of pwaSubs) {
+    if (!s.userId) continue;
+    let arr = subsByUser.get(s.userId);
+    if (!arr) {
+      arr = [];
+      subsByUser.set(s.userId, arr);
+    }
+    arr.push(s);
+  }
 
+  const prisma = ctx.getPrisma();
+  if (prisma && targetDay) {
+    const [dbUsers, pgChallenge] = await Promise.all([
+      prisma.user.findMany({
+        where: { role: 'USER' },
+        select: {
+          id: true,
+          employeeId: true,
+          fullName: true,
+          email: true,
+          phone: true,
+          avatarUrl: true,
+          totalScore: true,
+          totalTimeMs: true,
+          completedDays: true,
+          createdAt: true,
+        },
+      }),
+      prisma.dailyChallenge.findUnique({
+        where: { dayNumber: targetDay.dayNumber },
+        select: { id: true },
+      }),
+    ]);
+
+    const doneUserIds = new Set<string>();
+    if (pgChallenge) {
+      const doneRows = await prisma.challengeAttempt.findMany({
+        where: { challengeId: pgChallenge.id },
+        select: { userId: true },
+      });
+      for (const r of doneRows) doneUserIds.add(r.userId);
+    }
+
+    const results: {
+      user: UserRecord;
+      subscriptions: PwaPushSubscriptionRecord[];
+      targetDay: DailyChallengeItem;
+      neverStudiedAnyDay: boolean;
+    }[] = [];
+
+    for (const u of dbUsers) {
+      const doneTarget = doneUserIds.has(u.id);
+      const neverStudiedAnyDay = u.completedDays === 0 && !doneTarget;
+      if (!doneTarget || neverStudiedAnyDay) {
+        results.push({
+          user: {
+            id: u.id,
+            employeeId: u.employeeId,
+            fullName: u.fullName,
+            email: u.email,
+            phone: u.phone || '',
+            avatarUrl: u.avatarUrl || '',
+            passwordHash: '',
+            role: 'USER',
+            totalScore: u.totalScore,
+            totalTimeMs: u.totalTimeMs,
+            completedDays: u.completedDays,
+            createdAt: u.createdAt.toISOString(),
+          },
+          subscriptions: subsByUser.get(u.id) || [],
+          targetDay,
+          neverStudiedAnyDay,
+        });
+      }
+    }
+    return results;
+  }
+
+  const data = ctx.getData();
   const results: {
     user: UserRecord;
     subscriptions: PwaPushSubscriptionRecord[];
@@ -175,20 +368,84 @@ export function getUnstudiedAccountsWithPwa(ctx: StoreContext) {
     const neverStudiedAnyDay = user.completedDays === 0 && userAttempts.length === 0;
 
     if (!doneTargetDay || neverStudiedAnyDay) {
-      const userSubs = pwaSubs.filter(
-        (s) => s.userId === user.id || (s.employeeId && s.employeeId === user.employeeId)
-      );
-      results.push({ user, subscriptions: userSubs, targetDay, neverStudiedAnyDay });
+      results.push({
+        user,
+        subscriptions: subsByUser.get(user.id) || [],
+        targetDay,
+        neverStudiedAnyDay,
+      });
     }
   }
   return results;
 }
 
-export function getCompletedAccountsForCurrentDay(ctx: StoreContext) {
-  const data = ctx.getData();
+export async function getCompletedAccountsForCurrentDay(ctx: StoreContext) {
   const targetDay = getLatestUnlockedChallenge(ctx);
-  const pwaSubs = getPwaSubscriptions(ctx, true);
+  const pwaSubs = await getPwaSubscriptions(ctx, true);
+  const subsByUser = new Map<string, PwaPushSubscriptionRecord[]>();
+  for (const s of pwaSubs) {
+    if (!s.userId) continue;
+    let arr = subsByUser.get(s.userId);
+    if (!arr) {
+      arr = [];
+      subsByUser.set(s.userId, arr);
+    }
+    arr.push(s);
+  }
 
+  const prisma = ctx.getPrisma();
+  if (prisma && targetDay) {
+    const pgChallenge = await prisma.dailyChallenge.findUnique({
+      where: { dayNumber: targetDay.dayNumber },
+      select: { id: true },
+    });
+    if (!pgChallenge) return [];
+
+    const attempts = await prisma.challengeAttempt.findMany({
+      where: { challengeId: pgChallenge.id },
+      include: {
+        user: {
+          select: {
+            id: true,
+            employeeId: true,
+            fullName: true,
+            email: true,
+            phone: true,
+            avatarUrl: true,
+            role: true,
+            totalScore: true,
+            totalTimeMs: true,
+            completedDays: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+
+    return attempts
+      .filter((a) => a.user.role === 'USER')
+      .map((a) => ({
+        user: {
+          id: a.user.id,
+          employeeId: a.user.employeeId,
+          fullName: a.user.fullName,
+          email: a.user.email,
+          phone: a.user.phone || '',
+          avatarUrl: a.user.avatarUrl || '',
+          passwordHash: '',
+          role: 'USER' as const,
+          totalScore: a.user.totalScore,
+          totalTimeMs: a.user.totalTimeMs,
+          completedDays: a.user.completedDays,
+          createdAt: a.user.createdAt.toISOString(),
+        },
+        subscriptions: subsByUser.get(a.user.id) || [],
+        targetDay,
+        attemptScore: a.score,
+      }));
+  }
+
+  const data = ctx.getData();
   const results: {
     user: UserRecord;
     subscriptions: PwaPushSubscriptionRecord[];
@@ -202,37 +459,113 @@ export function getCompletedAccountsForCurrentDay(ctx: StoreContext) {
       (a) => a.userId === user.id && a.dayNumber === targetDay.dayNumber
     );
     if (attempt) {
-      const userSubs = pwaSubs.filter(
-        (s) => s.userId === user.id || (s.employeeId && s.employeeId === user.employeeId)
-      );
-      results.push({ user, subscriptions: userSubs, targetDay, attemptScore: attempt.score });
+      results.push({
+        user,
+        subscriptions: subsByUser.get(user.id) || [],
+        targetDay,
+        attemptScore: attempt.score,
+      });
     }
   }
   return results;
 }
 
-export function getPushCampaigns(ctx: StoreContext): PushCampaignRecord[] {
-  ctx.reloadIfChanged();
+export async function getPushCampaigns(ctx: StoreContext): Promise<PushCampaignRecord[]> {
+  const prisma = ctx.getPrisma();
+  if (prisma) {
+    try {
+      const rows = await prisma.pushCampaign.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      });
+      return rows.map((r) => ({
+        id: r.id,
+        type: r.type as PushCampaignRecord['type'],
+        title: r.title,
+        body: r.body,
+        targetUrl: r.targetUrl,
+        totalTargets: r.totalTargets,
+        sentCount: r.sentCount,
+        successCount: r.successCount,
+        failedCount: r.failedCount,
+        staggerIntervalMs: r.staggerIntervalMs,
+        totalSpreadMs: r.totalSpreadMs,
+        status: r.status as PushCampaignRecord['status'],
+        createdAt: r.createdAt.toISOString(),
+        completedAt: r.completedAt ? r.completedAt.toISOString() : null,
+        recentLogs: campaignLogsMap.get(r.id) || [],
+      }));
+    } catch {
+      // fall back to memory
+    }
+  }
   const data = ctx.getData();
   if (!data.pushCampaigns) data.pushCampaigns = [];
   return data.pushCampaigns;
 }
 
-export function addPushCampaign(
+export async function addPushCampaign(
   ctx: StoreContext,
   campaign: PushCampaignRecord
-): PushCampaignRecord {
-  ctx.reloadIfChanged();
+): Promise<PushCampaignRecord> {
+  campaignLogsMap.set(campaign.id, campaign.recentLogs || []);
+  const prisma = ctx.getPrisma();
+  if (prisma) {
+    try {
+      await prisma.pushCampaign.create({
+        data: {
+          id: campaign.id,
+          type: campaign.type,
+          title: campaign.title,
+          body: campaign.body,
+          targetUrl: campaign.targetUrl,
+          totalTargets: campaign.totalTargets,
+          sentCount: campaign.sentCount,
+          successCount: campaign.successCount,
+          failedCount: campaign.failedCount,
+          staggerIntervalMs: campaign.staggerIntervalMs,
+          totalSpreadMs: campaign.totalSpreadMs,
+          status: campaign.status,
+          createdAt: new Date(campaign.createdAt),
+          completedAt: campaign.completedAt ? new Date(campaign.completedAt) : null,
+        },
+      });
+    } catch (err: any) {
+      console.warn('[PushCampaign Create Warning]:', err?.message || err);
+    }
+  }
   const data = ctx.getData();
   if (!data.pushCampaigns) data.pushCampaigns = [];
   data.pushCampaigns.unshift(campaign);
   if (data.pushCampaigns.length > 30) data.pushCampaigns = data.pushCampaigns.slice(0, 30);
-  ctx.save();
   return campaign;
 }
 
+export async function updatePushCampaignProgress(
+  ctx: StoreContext,
+  campaign: PushCampaignRecord
+): Promise<void> {
+  campaignLogsMap.set(campaign.id, campaign.recentLogs || []);
+  const prisma = ctx.getPrisma();
+  if (prisma) {
+    try {
+      await prisma.pushCampaign.update({
+        where: { id: campaign.id },
+        data: {
+          sentCount: campaign.sentCount,
+          successCount: campaign.successCount,
+          failedCount: campaign.failedCount,
+          status: campaign.status,
+          completedAt: campaign.completedAt ? new Date(campaign.completedAt) : null,
+        },
+      });
+    } catch {
+      // ignore if campaign row missing
+    }
+  }
+}
+
 export function addInAppNotification(ctx: StoreContext, notif: InAppNotificationRecord) {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   if (!data.inAppNotifications) data.inAppNotifications = [];
   data.inAppNotifications.unshift(notif);
@@ -244,7 +577,6 @@ export function addInAppNotification(ctx: StoreContext, notif: InAppNotification
 }
 
 export function addBatchInAppNotifications(ctx: StoreContext, notifs: InAppNotificationRecord[]) {
-  ctx.reloadIfChanged();
   if (!notifs || notifs.length === 0) return;
   const data = ctx.getData();
   if (!data.inAppNotifications) data.inAppNotifications = [];
@@ -265,7 +597,6 @@ export function markNotificationsDelivered(
   if (!notificationIds || notificationIds.length === 0) return false;
   if (!userId && !deviceId) return false;
 
-  ctx.reloadIfChanged();
   const list = ctx.getData().inAppNotifications;
   if (!list || list.length === 0) return false;
 
@@ -298,9 +629,8 @@ export function getRecentInAppNotifications(
   ctx: StoreContext,
   userId?: string | null,
   sinceMs = 0,
-  options?: { forPushPoll?: boolean; deviceId?: string | null }
+  options?: { forPushPoll?: boolean; deviceId?: string | null; userCreatedAt?: string }
 ): InAppNotificationRecord[] {
-  ctx.reloadIfChanged();
   if (!userId) return [];
 
   if (sinceMs > 0 && sinceMs >= ctx.getLastNotificationTimestamp()) {
@@ -312,7 +642,8 @@ export function getRecentInAppNotifications(
   if (list.length === 0) return [];
 
   const userObj = data.users.find((u) => u.id === userId);
-  const userCreatedMs = userObj?.createdAt ? new Date(userObj.createdAt).getTime() : 0;
+  const createdStr = options?.userCreatedAt || userObj?.createdAt;
+  const userCreatedMs = createdStr ? new Date(createdStr).getTime() : 0;
   const pollWindowFloorMs = options?.forPushPoll
     ? Math.max(sinceMs, Date.now() - 24 * 60 * 60 * 1000)
     : sinceMs;
@@ -336,85 +667,31 @@ export function getRecentInAppNotifications(
   });
 }
 
-export function sendPersonalizedNotification(
-  ctx: StoreContext,
-  payload: {
-    targetType: 'all' | 'user';
-    targetValue?: string;
-    title: string;
-    body: string;
-    targetUrl?: string;
-    type?: PushNotificationType;
-  }
-): { sentCount: number; success: boolean } {
-  const data = ctx.getData();
-  let targets: UserRecord[] = [];
-  if (payload.targetType === 'user' && payload.targetValue) {
-    const u = data.users.find((usr) => usr.id === payload.targetValue);
-    if (u) targets = [u];
-  } else {
-    targets = data.users;
-  }
-
-  if (targets.length === 0) return { sentCount: 0, success: false };
-
-  const campaignId = `camp-custom-${Date.now()}`;
-  const targetUrl = payload.targetUrl || '#challenges';
-  const notifType: PushNotificationType = ALLOWED_NOTIFICATION_TYPES.has(payload.type || '')
-    ? (payload.type as PushNotificationType)
-    : 'NEW_TOP_1';
-
-  const generated = targets.map((user) => ({
-    id: `inapp-${Date.now()}-${user.id}`,
-    campaignId,
-    type: notifType,
-    userId: user.id,
-    title: payload.title
-      .replace(/\{name\}/gi, user.fullName)
-      .replace(/\{gen\}/gi, user.employeeId)
-      .replace(/\{score\}/gi, String(user.totalScore || 0)),
-    body: payload.body
-      .replace(/\{name\}/gi, user.fullName)
-      .replace(/\{gen\}/gi, user.employeeId)
-      .replace(/\{score\}/gi, String(user.totalScore || 0)),
-    targetUrl,
-    deliveredAt: new Date().toISOString(),
-  }));
-
-  addBatchInAppNotifications(ctx, generated);
-  console.log(
-    `[IN-APP NOTIF] 📢 Đã gửi thông báo cá nhân hóa tới ${targets.length} nhân viên (targetType: ${payload.targetType}${payload.targetValue ? `=${payload.targetValue}` : ''})`
-  );
-  return { sentCount: targets.length, success: true };
-}
-
+/** Pure read-only lookup of user devices (no mutation or save side-effects). */
 export function getUserDevices(
   ctx: StoreContext,
   userId: string,
   currentUa = ''
 ): UserDeviceRecord[] {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
-  if (!data.devices) data.devices = [];
-  const userDevices = data.devices.filter((d) => d.userId === userId);
+  const userDevices = (data.devices || []).filter((d) => d.userId === userId);
   if (userDevices.length === 0) {
     const parsed = parseDeviceFromUserAgent(currentUa);
-    const defaultDevice: UserDeviceRecord = {
-      id: `dev-${userId}-main`,
-      userId,
-      deviceType: parsed.deviceType,
-      deviceName: `${parsed.browser} trên ${parsed.os}`,
-      browser: parsed.browser,
-      os: parsed.os,
-      userAgent: currentUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-      isCurrent: true,
-      isPwaInstalled: true,
-      createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
-      lastActiveAt: new Date().toISOString(),
-    };
-    data.devices.push(defaultDevice);
-    ctx.save();
-    return [defaultDevice];
+    return [
+      {
+        id: `dev-${userId}-main`,
+        userId,
+        deviceType: parsed.deviceType,
+        deviceName: `${parsed.browser} trên ${parsed.os}`,
+        browser: parsed.browser,
+        os: parsed.os,
+        userAgent: currentUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        isCurrent: true,
+        isPwaInstalled: true,
+        createdAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      },
+    ];
   }
 
   return userDevices.map((d) => ({
@@ -429,7 +706,6 @@ export function recordUserDevice(
   userAgent = '',
   ip = ''
 ): UserDeviceRecord {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   if (!data.devices) data.devices = [];
   const parsed = parseDeviceFromUserAgent(userAgent);
@@ -460,13 +736,22 @@ export function recordUserDevice(
     createdAt: now,
     lastActiveAt: now,
   };
+
+  // Cap at max 5 devices per user and 5000 total to keep AppStateStore small
+  const userDevCount = data.devices.filter((d) => d.userId === userId).length;
+  if (userDevCount >= 5) {
+    const oldestIdx = data.devices.findIndex((d) => d.userId === userId);
+    if (oldestIdx !== -1) data.devices.splice(oldestIdx, 1);
+  }
   data.devices.push(newDevice);
+  if (data.devices.length > 5000) {
+    data.devices = data.devices.slice(-5000);
+  }
   ctx.save();
   return newDevice;
 }
 
 export function removeUserDevice(ctx: StoreContext, userId: string, deviceId: string): boolean {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   if (!data.devices) return false;
   const initialLen = data.devices.length;
@@ -479,18 +764,18 @@ export function removeUserDevice(ctx: StoreContext, userId: string, deviceId: st
 }
 
 export function getEvents(ctx: StoreContext, onlyVisible = false): EventPopupItem[] {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   if (!Array.isArray(data.events) || data.events.length === 0) {
     data.events = JSON.parse(JSON.stringify(DEFAULT_POPUP_EVENTS));
-    ctx.save();
   }
   const list = [...(data.events || [])].sort((a, b) => a.orderIndex - b.orderIndex);
   return onlyVisible ? list.filter((e) => e.isVisible) : list;
 }
 
-export function createEvent(ctx: StoreContext, input: Partial<EventPopupItem>): EventPopupItem {
-  ctx.reloadIfChanged();
+export async function createEvent(
+  ctx: StoreContext,
+  input: Partial<EventPopupItem>
+): Promise<EventPopupItem> {
   const data = ctx.getData();
   if (!Array.isArray(data.events)) {
     data.events = JSON.parse(JSON.stringify(DEFAULT_POPUP_EVENTS));
@@ -521,16 +806,15 @@ export function createEvent(ctx: StoreContext, input: Partial<EventPopupItem>): 
 
   events.push(newEvent);
   data.events = events;
-  ctx.save();
+  await ctx.saveAndWait();
   return newEvent;
 }
 
-export function updateEvent(
+export async function updateEvent(
   ctx: StoreContext,
   id: string,
   patch: Partial<EventPopupItem>
-): EventPopupItem | null {
-  ctx.reloadIfChanged();
+): Promise<EventPopupItem | null> {
   const data = ctx.getData();
   if (!Array.isArray(data.events)) {
     data.events = JSON.parse(JSON.stringify(DEFAULT_POPUP_EVENTS));
@@ -553,12 +837,14 @@ export function updateEvent(
 
   events[idx] = updated;
   data.events = events;
-  ctx.save();
+  await ctx.saveAndWait();
   return updated;
 }
 
-export function toggleEventVisibility(ctx: StoreContext, id: string): EventPopupItem | null {
-  ctx.reloadIfChanged();
+export async function toggleEventVisibility(
+  ctx: StoreContext,
+  id: string
+): Promise<EventPopupItem | null> {
   const data = ctx.getData();
   if (!Array.isArray(data.events)) {
     data.events = JSON.parse(JSON.stringify(DEFAULT_POPUP_EVENTS));
@@ -570,27 +856,25 @@ export function toggleEventVisibility(ctx: StoreContext, id: string): EventPopup
   event.isVisible = !event.isVisible;
   event.updatedAt = new Date().toISOString();
   data.events = events;
-  ctx.save();
+  await ctx.saveAndWait();
   return event;
 }
 
-export function deleteEvent(ctx: StoreContext, id: string): boolean {
-  ctx.reloadIfChanged();
+export async function deleteEvent(ctx: StoreContext, id: string): Promise<boolean> {
   const data = ctx.getData();
   if (!Array.isArray(data.events)) return false;
   const initialLen = data.events.length;
   data.events = data.events.filter((e) => e.id !== id);
   if (data.events.length !== initialLen) {
-    ctx.save();
+    await ctx.saveAndWait();
     return true;
   }
   return false;
 }
 
-export function resetEventsToDefault(ctx: StoreContext): EventPopupItem[] {
-  ctx.reloadIfChanged();
+export async function resetEventsToDefault(ctx: StoreContext): Promise<EventPopupItem[]> {
   const defaults: EventPopupItem[] = JSON.parse(JSON.stringify(DEFAULT_POPUP_EVENTS));
   ctx.getData().events = defaults;
-  ctx.save();
+  await ctx.saveAndWait();
   return defaults;
 }

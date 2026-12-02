@@ -6,7 +6,7 @@ export type AdminSubTab =
   | 'notifications'
   | 'security';
 
-export const ADMIN_SUBTABS: readonly AdminSubTab[] = [
+const ADMIN_SUBTABS: readonly AdminSubTab[] = [
   'dashboard',
   'users',
   'challenges',
@@ -15,19 +15,19 @@ export const ADMIN_SUBTABS: readonly AdminSubTab[] = [
   'security',
 ] as const;
 
-export interface AdminRouteState {
+interface AdminRouteState {
   subTab: AdminSubTab;
   dayNumber?: number;
 }
 
-export interface AdminRouteMeta {
+interface AdminRouteMeta {
   segment: AdminSubTab;
   titleVi: string;
   titleEn: string;
   titleKo: string;
 }
 
-export const ADMIN_ROUTE_META: Record<AdminSubTab, AdminRouteMeta> = {
+const ADMIN_ROUTE_META: Record<AdminSubTab, AdminRouteMeta> = {
   dashboard: {
     segment: 'dashboard',
     titleVi: 'Tổng quan CMS',

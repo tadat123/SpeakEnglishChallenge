@@ -1,11 +1,12 @@
 import bcrypt from 'bcryptjs';
 import { PrismaClient } from '@prisma/client';
-import {
+import type {
   DailyChallengeItem,
   QuestionItem,
   WorkplaceWordItem,
-  generateChallengeDays,
-} from './seedData.js';
+} from '@speak-right/shared';
+import { generateChallengeDays } from './seedData.js';
+import { redisService } from './redisClient.js';
 import {
   ActiveQuizSession,
   AttemptRecord,
@@ -25,9 +26,8 @@ import {
   checkAndReloadAppStateFromPostgres,
   ensurePostgresAppStateTable,
   loadAppStateFromPostgres,
+  recordAttemptInPostgres,
   saveAppStateToPostgres,
-  syncAttemptToPostgres,
-  syncDatabaseWithPostgres,
   syncUserCreateToPostgres,
   waitForPendingPostgresSave,
 } from './store/postgresSync.js';
@@ -37,53 +37,64 @@ import * as adminStatsOps from './store/adminStatsStore.js';
 
 export * from './store/storeTypes.js';
 
-const dbUrl = process.env.DIRECT_URL || process.env.DATABASE_URL;
+const dbUrl = process.env.DATABASE_URL || process.env.DIRECT_URL;
 let prisma: PrismaClient | null = null;
 if (dbUrl) {
   try {
     prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
-    console.log('[DB] Đã khởi tạo Prisma Client kết nối trực tiếp tới PostgreSQL (100% Database Mode - No db.json)!');
+    console.log('[DB] Đã khởi tạo Prisma Client (PostgreSQL + PgBouncer Ready - No db.json)!');
   } catch (err) {
     console.warn('Prisma Client init warning:', err);
   }
 }
 
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-
 class DataStore {
   private data: DatabaseShape;
-  private activeSessions = new Map<string, ActiveQuizSession>();
   private forceLockedDays = new Map<number, number>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
   private lastNotificationTimestamp = 0;
+  private stateVersion = 1;
   private readonly ctx: StoreContext;
 
   constructor() {
     this.ctx = {
       getData: () => this.data,
       getPrisma: () => prisma,
-      reloadIfChanged: () => this.reloadIfChanged(),
       save: () => this.save(),
+      saveAndWait: () => this.saveAndWait(),
       ensurePushState: (parsed) => this.ensurePushState(parsed),
-      activeSessions: this.activeSessions,
       forceLockedDays: this.forceLockedDays,
       getLastNotificationTimestamp: () => this.lastNotificationTimestamp,
       setLastNotificationTimestamp: (ts) => {
         this.lastNotificationTimestamp = ts;
+      },
+      getStateVersion: () => this.stateVersion,
+      setStateVersion: (v) => {
+        this.stateVersion = v;
       },
     };
 
     this.data = this.createInitialInMemorySeed();
     void this.bootstrapFromPostgres();
 
-    // Đồng bộ ngầm cực nhẹ giữa các container api-1, api-2, api-3 thông qua PostgreSQL
-    setInterval(() => {
-      void checkAndReloadAppStateFromPostgres(this.ctx);
-    }, 450);
+    redisService.onStateUpdated((remoteVersion) => {
+      if (remoteVersion !== this.stateVersion) {
+        void loadAppStateFromPostgres(this.ctx);
+      }
+    });
 
-    setInterval(() => {
-      void syncDatabaseWithPostgres(this.ctx, true);
-    }, 3000);
+    redisService.onLeaderboardInvalidated(() => {
+      adminStatsOps.invalidateLocalLeaderboardCache();
+    });
+
+    // Safety fallback sync only: 10s when Redis Pub/Sub is off, 60s when Redis Pub/Sub is active
+    this.syncTimer = setInterval(() => {
+      if (!prisma) return;
+      const intervalTick = redisService.isReady() ? 6 : 1;
+      if (intervalTick > 1 && Math.floor(Date.now() / 10000) % intervalTick !== 0) return;
+      void checkAndReloadAppStateFromPostgres(this.ctx);
+    }, 10_000);
   }
 
   private async bootstrapFromPostgres(): Promise<void> {
@@ -91,38 +102,25 @@ class DataStore {
     try {
       await ensurePostgresAppStateTable(prisma);
       await loadAppStateFromPostgres(this.ctx);
-      await syncDatabaseWithPostgres(this.ctx, true);
       const admin = this.data.users.find((u) => u.employeeId === '88888888');
       if (admin) {
         await syncUserCreateToPostgres(prisma, admin);
       }
+      const userCount = await prisma.user.count();
       console.log(
-        `[PostgreSQL] Đã nạp thành công ${this.data.users.length} users, ${this.data.challenges.length} ngày thi, ${this.data.attempts.length} lượt nộp bài từ PostgreSQL!`
+        `[PostgreSQL] Bootstrap hoàn tất: ${userCount} users, ${this.data.challenges.length} ngày thi (stateVersion=${this.stateVersion}).`
       );
     } catch (err: any) {
       console.warn('[PostgreSQL] Bootstrap notice:', err?.message || err);
     }
   }
 
-  private reloadIfChanged(): void {
-    // Mọi đồng bộ được thực hiện hoàn toàn qua PostgreSQL (AppStateStore + User + ChallengeAttempt).
-    // Tuyệt đối không đọc/ghi bất kỳ file db.json nào trên ổ đĩa.
-  }
-
   public getPrisma(): PrismaClient | null {
     return prisma;
   }
 
-  public getLastMtime(): number {
-    return Date.now();
-  }
-
-  public async syncFromPostgres(): Promise<void> {
-    await syncDatabaseWithPostgres(this.ctx, true);
-  }
-
-  public async checkPostgresVersion(): Promise<void> {
-    await checkAndReloadAppStateFromPostgres(this.ctx);
+  public getStateVersion(): number {
+    return this.stateVersion;
   }
 
   public async waitForPendingWrites(): Promise<void> {
@@ -132,6 +130,18 @@ class DataStore {
       await saveAppStateToPostgres(this.ctx);
     }
     await waitForPendingPostgresSave();
+  }
+
+  public async close(): Promise<void> {
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    await this.waitForPendingWrites();
+    if (prisma) {
+      await prisma.$disconnect().catch(() => {});
+    }
+    await redisService.close();
   }
 
   private ensurePushState(parsed: DatabaseShape): DatabaseShape {
@@ -180,8 +190,10 @@ class DataStore {
       parsed.pushConfig.nightUnstudiedHour = parsed.pushConfig.nightUnstudiedHour ?? 21;
       parsed.pushConfig.nightUnstudiedMinute = parsed.pushConfig.nightUnstudiedMinute ?? 0;
       parsed.pushConfig.lastMorningNotifiedDate = parsed.pushConfig.lastMorningNotifiedDate ?? null;
-      parsed.pushConfig.lastEveningTop1NotifiedDate = parsed.pushConfig.lastEveningTop1NotifiedDate ?? null;
-      parsed.pushConfig.lastNightUnstudiedNotifiedDate = parsed.pushConfig.lastNightUnstudiedNotifiedDate ?? null;
+      parsed.pushConfig.lastEveningTop1NotifiedDate =
+        parsed.pushConfig.lastEveningTop1NotifiedDate ?? null;
+      parsed.pushConfig.lastNightUnstudiedNotifiedDate =
+        parsed.pushConfig.lastNightUnstudiedNotifiedDate ?? null;
     }
 
     return parsed;
@@ -223,17 +235,22 @@ class DataStore {
     });
   }
 
-  /**
-   * Lưu trạng thái trực tiếp vào PostgreSQL (bảng AppStateStore). Tuyệt đối không dùng db.json.
-   */
   public save() {
-    adminStatsOps.invalidateLeaderboardCache();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
     void saveAppStateToPostgres(this.ctx);
   }
 
-  /**
-   * Lưu trì hoãn 300ms vào PostgreSQL cho các nhịp heartbeat tần suất cao.
-   */
+  public async saveAndWait(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    await saveAppStateToPostgres(this.ctx);
+  }
+
   public saveDeferred() {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
@@ -254,7 +271,8 @@ class DataStore {
       email: existingAdmin?.email || 'admin.speakright@gmail.com',
       phone: existingAdmin?.phone || '0901234567',
       department: existingAdmin?.department || 'HR & Training',
-      avatarUrl: existingAdmin?.avatarUrl || 'https://api.dicebear.com/7.x/avataaars/svg?seed=AdminSpeak',
+      avatarUrl:
+        existingAdmin?.avatarUrl || 'https://api.dicebear.com/7.x/avataaars/svg?seed=AdminSpeak',
       passwordHash: adminPassHash,
       role: 'ADMIN',
       totalScore: 0,
@@ -271,17 +289,19 @@ class DataStore {
     this.data.inAppNotifications = [];
     this.data.pushCampaigns = [];
     this.data.pwaSubscriptions = [];
-    this.activeSessions.clear();
     this.forceLockedDays.clear();
-    this.data.challenges = generateChallengeDays(this.data.challengeTotalDays || this.data.challenges.length || 21);
+    this.data.challenges = generateChallengeDays(
+      this.data.challengeTotalDays || this.data.challenges.length || 21
+    );
 
-    this.startChallengeSchedule({ lockAllUntilStart: true });
-    await saveAppStateToPostgres(this.ctx);
+    await redisService.clearAllSessions(90);
+    await this.startChallengeSchedule({ lockAllUntilStart: true });
 
     if (prisma) {
       try {
         await prisma.challengeAttempt.deleteMany();
         await prisma.pwaPushSubscription.deleteMany();
+        await prisma.pushCampaign.deleteMany();
         await prisma.user.deleteMany({ where: { employeeId: { not: '88888888' } } });
         await prisma.user.upsert({
           where: { employeeId: '88888888' },
@@ -310,80 +330,260 @@ class DataStore {
       }
     }
 
+    await adminStatsOps.invalidateLeaderboardCache();
+
     return {
       success: true,
       message:
-        'Hệ thống đã được thiết lập mới hoàn toàn trong PostgreSQL! Chỉ còn duy nhất tài khoản Admin (GEN: 88888888 / Mật khẩu: Admin@2026).',
+        'Hệ thống đã được thiết lập mới hoàn toàn trong PostgreSQL! Chỉ còn duy nhất tài khoản Admin (GEN: 88888888).',
     };
-  }
-
-  private pruneExpiredSessions() {
-    const now = Date.now();
-    for (const [key, session] of this.activeSessions.entries()) {
-      if (now - session.startedAt > SESSION_TTL_MS) {
-        this.activeSessions.delete(key);
-      }
-    }
   }
 
   // ==================== USER QUERIES & ATTEMPTS ====================
 
-  public getUsers() {
-    return this.data.users;
+  private mapPrismaUser(u: {
+    id: string;
+    employeeId: string;
+    fullName: string;
+    email: string;
+    phone: string | null;
+    department: string | null;
+    avatarUrl: string | null;
+    passwordHash: string;
+    role: string;
+    totalScore: number;
+    totalTimeMs: number;
+    completedDays: number;
+    resetOtpCode: string | null;
+    resetToken: string | null;
+    resetExpiresAt: Date | null;
+    createdAt: Date;
+  }): UserRecord {
+    return {
+      id: u.id,
+      employeeId: u.employeeId,
+      fullName: u.fullName,
+      email: u.email,
+      phone: u.phone || '',
+      department: u.department || '',
+      avatarUrl: u.avatarUrl || '',
+      passwordHash: u.passwordHash,
+      role: u.role as 'USER' | 'ADMIN',
+      totalScore: u.totalScore,
+      totalTimeMs: u.totalTimeMs,
+      completedDays: u.completedDays,
+      resetOtpCode: u.resetOtpCode,
+      resetToken: u.resetToken,
+      resetExpiresAt: u.resetExpiresAt ? u.resetExpiresAt.toISOString() : null,
+      createdAt: u.createdAt.toISOString(),
+    };
   }
 
-  public findUserByIdentifier(identifier: string): UserRecord | undefined {
+  public async getAllUsersLite(): Promise<
+    Array<{ id: string; employeeId: string; fullName: string; totalScore: number }>
+  > {
+    if (prisma) {
+      return prisma.user.findMany({
+        select: { id: true, employeeId: true, fullName: true, totalScore: true },
+      });
+    }
+    return this.data.users.map((u) => ({
+      id: u.id,
+      employeeId: u.employeeId,
+      fullName: u.fullName,
+      totalScore: u.totalScore,
+    }));
+  }
+
+  public async findUserByIdentifier(identifier: string): Promise<UserRecord | undefined> {
     const clean = identifier.trim().toLowerCase();
+    if (prisma) {
+      const row = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { employeeId: { equals: clean, mode: 'insensitive' } },
+            { email: { equals: clean, mode: 'insensitive' } },
+          ],
+        },
+      });
+      return row ? this.mapPrismaUser(row) : undefined;
+    }
     return this.data.users.find(
       (u) => u.employeeId.toLowerCase() === clean || u.email.toLowerCase() === clean
     );
   }
 
-  public findUserById(id: string): UserRecord | undefined {
+  public async findUserById(id: string): Promise<UserRecord | undefined> {
+    if (prisma) {
+      const row = await prisma.user.findUnique({ where: { id } });
+      return row ? this.mapPrismaUser(row) : undefined;
+    }
     return this.data.users.find((u) => u.id === id);
   }
 
   public async createUser(user: UserRecord): Promise<UserRecord> {
-    this.data.users.push(user);
-    adminStatsOps.invalidateLeaderboardCache();
-    await syncUserCreateToPostgres(prisma, user);
+    if (prisma) {
+      await syncUserCreateToPostgres(prisma, user);
+    } else {
+      this.data.users.push(user);
+    }
+    await adminStatsOps.invalidateLeaderboardCache();
     return user;
   }
 
-  public getUserAttempts(userId: string): AttemptRecord[] {
+  public async updateUserResetCredentials(
+    userId: string,
+    otpCode: string | null,
+    resetToken: string | null,
+    expiresAtIso: string | null
+  ): Promise<void> {
+    if (prisma) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: {
+          resetOtpCode: otpCode,
+          resetToken,
+          resetExpiresAt: expiresAtIso ? new Date(expiresAtIso) : null,
+        },
+      });
+    } else {
+      const mem = this.data.users.find((u) => u.id === userId);
+      if (mem) {
+        mem.resetOtpCode = otpCode;
+        mem.resetToken = resetToken;
+        mem.resetExpiresAt = expiresAtIso;
+      }
+    }
+  }
+
+  public async updateUserPassword(userId: string, newPasswordHash: string): Promise<void> {
+    if (prisma) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: {
+          passwordHash: newPasswordHash,
+          resetOtpCode: null,
+          resetToken: null,
+          resetExpiresAt: null,
+        },
+      });
+    } else {
+      const mem = this.data.users.find((u) => u.id === userId);
+      if (mem) {
+        mem.passwordHash = newPasswordHash;
+        mem.resetOtpCode = null;
+        mem.resetToken = null;
+        mem.resetExpiresAt = null;
+      }
+    }
+  }
+
+  public async getUserAttempts(userId: string): Promise<AttemptRecord[]> {
+    if (prisma) {
+      const rows = await prisma.challengeAttempt.findMany({
+        where: { userId },
+        include: { challenge: { select: { dayNumber: true } } },
+      });
+      return rows.map((a) => {
+        const meta = (a.answersDetail as Record<string, any>)?._meta;
+        return {
+          id: a.id,
+          userId: a.userId,
+          challengeId: a.challengeId,
+          dayNumber: a.challenge?.dayNumber ?? a.challengeId,
+          score: a.score,
+          practiceScore: meta?.practiceScore ?? meta?.rawScore ?? a.score,
+          isExpired: Boolean(meta?.isExpired),
+          correctCount: a.correctCount,
+          wrongCount: a.wrongCount,
+          timeSpentMs: a.timeSpentMs,
+          answersDetail: (a.answersDetail as Record<string, unknown>) || {},
+          startedAt: a.startedAt.toISOString(),
+          completedAt: a.completedAt.toISOString(),
+        };
+      });
+    }
     return this.data.attempts.filter((a) => a.userId === userId);
   }
 
-  public getAttempt(userId: string, dayNumber: number): AttemptRecord | undefined {
+  public async getAttempt(userId: string, dayNumber: number): Promise<AttemptRecord | undefined> {
+    if (prisma) {
+      const pgChallenge = await prisma.dailyChallenge.findUnique({
+        where: { dayNumber },
+        select: { id: true },
+      });
+      if (!pgChallenge) return undefined;
+      const a = await prisma.challengeAttempt.findUnique({
+        where: { userId_challengeId: { userId, challengeId: pgChallenge.id } },
+      });
+      if (!a) return undefined;
+      const meta = (a.answersDetail as Record<string, any>)?._meta;
+      return {
+        id: a.id,
+        userId: a.userId,
+        challengeId: a.challengeId,
+        dayNumber,
+        score: a.score,
+        practiceScore: meta?.practiceScore ?? meta?.rawScore ?? a.score,
+        isExpired: Boolean(meta?.isExpired),
+        correctCount: a.correctCount,
+        wrongCount: a.wrongCount,
+        timeSpentMs: a.timeSpentMs,
+        answersDetail: (a.answersDetail as Record<string, unknown>) || {},
+        startedAt: a.startedAt.toISOString(),
+        completedAt: a.completedAt.toISOString(),
+      };
+    }
     return this.data.attempts.find((a) => a.userId === userId && a.dayNumber === dayNumber);
   }
 
   public async recordAttempt(attempt: AttemptRecord) {
-    const existing = this.getAttempt(attempt.userId, attempt.dayNumber);
-    if (existing) {
-      return {
-        isFirstOfficialAttempt: false,
-        climbedToTop1: false,
-        previousTop1: null,
-        newTop1: null,
-      };
-    }
-
-    const prevTop1 = this.getLeaderboard()[0] || null;
+    const prevLeaderboard = await this.getLeaderboard();
+    const prevTop1 = prevLeaderboard[0] || null;
     const cfg = this.getPushConfig();
     const baselineTop1Id = cfg.lastTop1UserId || prevTop1?.id || null;
 
-    this.data.attempts.push(attempt);
-    const user = this.findUserById(attempt.userId);
-    if (user) {
-      const userAttempts = this.data.attempts.filter((a) => a.userId === user.id);
-      user.totalScore = userAttempts.reduce((acc, a) => acc + (Number(a.score) || 0), 0);
-      user.totalTimeMs = userAttempts.reduce((acc, a) => acc + (Number(a.timeSpentMs) || 0), 0);
-      user.completedDays = new Set(userAttempts.map((a) => a.dayNumber)).size;
+    if (prisma) {
+      const user = await this.findUserById(attempt.userId);
+      const challengeItem = this.data.challenges.find((c) => c.dayNumber === attempt.dayNumber);
+      const { isFirstOfficialAttempt } = await recordAttemptInPostgres(
+        prisma,
+        user,
+        challengeItem,
+        attempt
+      );
+      if (!isFirstOfficialAttempt) {
+        return {
+          isFirstOfficialAttempt: false,
+          climbedToTop1: false,
+          previousTop1: null,
+          newTop1: null,
+        };
+      }
+    } else {
+      const existing = this.data.attempts.find(
+        (a) => a.userId === attempt.userId && a.dayNumber === attempt.dayNumber
+      );
+      if (existing) {
+        return {
+          isFirstOfficialAttempt: false,
+          climbedToTop1: false,
+          previousTop1: null,
+          newTop1: null,
+        };
+      }
+      this.data.attempts.push(attempt);
+      const user = this.data.users.find((u) => u.id === attempt.userId);
+      if (user) {
+        const userAttempts = this.data.attempts.filter((a) => a.userId === user.id);
+        user.totalScore = userAttempts.reduce((acc, a) => acc + (Number(a.score) || 0), 0);
+        user.totalTimeMs = userAttempts.reduce((acc, a) => acc + (Number(a.timeSpentMs) || 0), 0);
+        user.completedDays = new Set(userAttempts.map((a) => a.dayNumber)).size;
+      }
     }
 
-    adminStatsOps.invalidateLeaderboardCache();
-    const newTop1 = this.getLeaderboard()[0] || null;
+    await adminStatsOps.invalidateLeaderboardCache();
+    const newTop1 = (await this.getLeaderboard())[0] || null;
     const climbedToTop1 = Boolean(
       newTop1 && newTop1.totalScore > 0 && baselineTop1Id !== newTop1.id
     );
@@ -392,31 +592,39 @@ class DataStore {
       this.saveDeferred();
     }
 
-    const challengeItem = this.data.challenges.find((c) => c.dayNumber === attempt.dayNumber);
-    await syncAttemptToPostgres(prisma, user, challengeItem, attempt);
-
     return {
       isFirstOfficialAttempt: true,
       climbedToTop1,
       previousTop1: prevTop1
-        ? { id: prevTop1.id, fullName: prevTop1.fullName, employeeId: prevTop1.employeeId, totalScore: prevTop1.totalScore }
+        ? {
+            id: prevTop1.id,
+            fullName: prevTop1.fullName,
+            employeeId: prevTop1.employeeId,
+            totalScore: prevTop1.totalScore,
+          }
         : null,
       newTop1: newTop1
-        ? { id: newTop1.id, fullName: newTop1.fullName, employeeId: newTop1.employeeId, totalScore: newTop1.totalScore }
+        ? {
+            id: newTop1.id,
+            fullName: newTop1.fullName,
+            employeeId: newTop1.employeeId,
+            totalScore: newTop1.totalScore,
+          }
         : null,
     };
   }
 
-  // ==================== ACTIVE QUIZ SESSIONS ====================
+  // ==================== ACTIVE QUIZ SESSIONS (REDIS-BACKED) ====================
 
-  public startQuizSession(userId: string, dayNumber: number): ActiveQuizSession | null {
-    this.pruneExpiredSessions();
-    const user = this.findUserById(userId);
+  public async startQuizSession(
+    userId: string,
+    dayNumber: number
+  ): Promise<ActiveQuizSession | null> {
+    const user = await this.findUserById(userId);
     const challenge = this.getChallengeByDay(dayNumber);
     if (!user || !challenge || !this.isDayUnlocked(challenge)) return null;
 
-    const sessionKey = `${userId}:${dayNumber}`;
-    const existing = this.activeSessions.get(sessionKey);
+    const existing = await redisService.getQuizSession(userId, dayNumber);
     if (
       existing &&
       Array.isArray(existing.questionsSnapshot) &&
@@ -456,12 +664,11 @@ class DataStore {
       questionsSnapshot,
     };
 
-    this.activeSessions.set(sessionKey, session);
-    this.saveDeferred();
+    await redisService.setQuizSession(session);
     return session;
   }
 
-  public syncQuizSessionProgress(
+  public async syncQuizSessionProgress(
     userId: string,
     dayNumber: number,
     progress: {
@@ -470,10 +677,8 @@ class DataStore {
       elapsedSeconds?: number;
       q10ElapsedSeconds?: number;
     }
-  ): ActiveQuizSession | null {
-    this.pruneExpiredSessions();
-    const sessionKey = `${userId}:${dayNumber}`;
-    const session = this.activeSessions.get(sessionKey);
+  ): Promise<ActiveQuizSession | null> {
+    const session = await redisService.getQuizSession(userId, dayNumber);
     if (!session) return null;
 
     if (typeof progress.currentIndex === 'number' && progress.currentIndex >= 0) {
@@ -483,29 +688,36 @@ class DataStore {
       session.answers = { ...(session.answers || {}), ...progress.answers };
     }
     if (typeof progress.elapsedSeconds === 'number' && progress.elapsedSeconds >= 0) {
-      session.elapsedSeconds = Math.max(session.elapsedSeconds || 0, Math.floor(progress.elapsedSeconds));
+      session.elapsedSeconds = Math.max(
+        session.elapsedSeconds || 0,
+        Math.floor(progress.elapsedSeconds)
+      );
     }
     if (typeof progress.q10ElapsedSeconds === 'number' && progress.q10ElapsedSeconds >= 0) {
       session.q10ElapsedSeconds = Math.floor(progress.q10ElapsedSeconds);
     }
     session.lastSyncedAt = Date.now();
-    this.activeSessions.set(sessionKey, session);
-    this.saveDeferred();
+    await redisService.setQuizSession(session);
     return session;
   }
 
-  public getActiveSession(userId: string, dayNumber: number): ActiveQuizSession | undefined {
-    this.pruneExpiredSessions();
-    return this.activeSessions.get(`${userId}:${dayNumber}`);
+  public async getActiveSession(
+    userId: string,
+    dayNumber: number
+  ): Promise<ActiveQuizSession | undefined> {
+    return redisService.getQuizSession(userId, dayNumber);
   }
 
-  public completeActiveSession(userId: string, dayNumber: number) {
-    this.activeSessions.delete(`${userId}:${dayNumber}`);
-    this.saveDeferred();
+  public async completeActiveSession(userId: string, dayNumber: number): Promise<void> {
+    await redisService.deleteQuizSession(userId, dayNumber);
   }
 
-  public markSessionQ10Finished(userId: string, dayNumber: number, clientElapsedSeconds?: number): number | null {
-    const session = this.getActiveSession(userId, dayNumber);
+  public async markSessionQ10Finished(
+    userId: string,
+    dayNumber: number,
+    clientElapsedSeconds?: number
+  ): Promise<number | null> {
+    const session = await this.getActiveSession(userId, dayNumber);
     if (!session) return null;
     if (!session.q10FinishedAt) session.q10FinishedAt = Date.now();
     if (typeof clientElapsedSeconds === 'number' && clientElapsedSeconds > 0) {
@@ -514,34 +726,25 @@ class DataStore {
     } else if (!session.q10ElapsedSeconds && session.elapsedSeconds) {
       session.q10ElapsedSeconds = session.elapsedSeconds;
     }
-    this.saveDeferred();
-    if (session.q10ElapsedSeconds && session.q10ElapsedSeconds > 0) {
-      return Math.max(2000, session.q10ElapsedSeconds * 1000);
-    }
+    await redisService.setQuizSession(session);
     return Math.max(2000, session.q10FinishedAt - session.startedAt);
   }
 
-  public clearSessionQ10Finished(userId: string, dayNumber: number): void {
-    const session = this.getActiveSession(userId, dayNumber);
+  public async clearSessionQ10Finished(userId: string, dayNumber: number): Promise<void> {
+    const session = await this.getActiveSession(userId, dayNumber);
     if (session) {
       delete session.q10FinishedAt;
       delete session.q10ElapsedSeconds;
-      this.saveDeferred();
+      await redisService.setQuizSession(session);
     }
   }
 
-  public getActiveSessionsForDay(dayNumber: number): ActiveQuizSession[] {
-    this.pruneExpiredSessions();
-    return Array.from(this.activeSessions.values()).filter((s) => s.dayNumber === dayNumber);
+  public async getActiveSessionsForDay(dayNumber: number): Promise<ActiveQuizSession[]> {
+    return redisService.getSessionsForDay(dayNumber);
   }
 
-  public getAllActiveSessionCounts(): Record<number, number> {
-    this.pruneExpiredSessions();
-    const counts: Record<number, number> = {};
-    for (const s of this.activeSessions.values()) {
-      counts[s.dayNumber] = (counts[s.dayNumber] || 0) + 1;
-    }
-    return counts;
+  public async getAllActiveSessionCounts(): Promise<Record<number, number>> {
+    return redisService.getActiveSessionCountsByDay(this.data.challenges.map((c) => c.dayNumber));
   }
 
   public isSessionForceLocked(dayNumber: number, _sessionStartedAt?: number): boolean {
@@ -562,15 +765,20 @@ class DataStore {
   public getDayEndDate = (c: DailyChallengeItem) => challengeOps.getDayEndDate(c);
   public isDayPassedDeadline = (c: DailyChallengeItem) => challengeOps.isDayPassedDeadline(c);
   public isResultsRevealed = (c: DailyChallengeItem) => challengeOps.isResultsRevealed(c);
-  public isDayEnded = (c: DailyChallengeItem) => challengeOps.isDayPassedDeadline(c);
-  public toggleRevealResults(dayNumber: number, forceRevealed?: boolean): DailyChallengeItem | null {
+  public async toggleRevealResults(
+    dayNumber: number,
+    forceRevealed?: boolean
+  ): Promise<DailyChallengeItem | null> {
     const challenge = this.getChallengeByDay(dayNumber);
     if (!challenge) return null;
-    challenge.forceRevealed = forceRevealed !== undefined ? forceRevealed : !challenge.forceRevealed;
-    this.save();
+    challenge.forceRevealed =
+      forceRevealed !== undefined ? forceRevealed : !challenge.forceRevealed;
+    await this.saveAndWait();
+    await adminStatsOps.invalidateLeaderboardCache();
     return challenge;
   }
-  public getChallengeEventState = (): ChallengeEventState => challengeOps.getChallengeEventState(this.ctx);
+  public getChallengeEventState = (): ChallengeEventState =>
+    challengeOps.getChallengeEventState(this.ctx);
   public getTodayChallenge = () => challengeOps.getTodayChallenge(this.ctx);
   public buildGuestQuestions = (dayNumber: number, guestSeed: string) =>
     challengeOps.buildGuestQuestions(this.ctx, dayNumber, guestSeed);
@@ -596,8 +804,11 @@ class DataStore {
     challengeOps.deleteQuestionFromDay(this.ctx, dayNumber, questionId);
   public copyQuestionsToAllDays = (sourceDayNumber: number) =>
     challengeOps.copyQuestionsToAllDays(this.ctx, sourceDayNumber);
-  public updateDayQ11Words = (dayNumber: number, words: WorkplaceWordItem[], cloneToAllDays = false) =>
-    challengeOps.updateDayQ11Words(this.ctx, dayNumber, words, cloneToAllDays);
+  public updateDayQ11Words = (
+    dayNumber: number,
+    words: WorkplaceWordItem[],
+    cloneToAllDays = false
+  ) => challengeOps.updateDayQ11Words(this.ctx, dayNumber, words, cloneToAllDays);
   public bulkImportQuestions = (
     rows: BulkImportQuestionRow[],
     options?: { mode?: 'overwrite' | 'append'; targetDayNumber?: number }
@@ -607,9 +818,12 @@ class DataStore {
 
   public getLeaderboard = (includeUnrevealed = false) =>
     adminStatsOps.getLeaderboard(this.ctx, includeUnrevealed);
-  public getDashboardStats = (dayFilter?: number) => adminStatsOps.getDashboardStats(this.ctx, dayFilter);
-  public getAdminUsers = (search = '') => adminStatsOps.getAdminUsers(this.ctx, search);
-  public getAdminUserDetails = (userId: string) => adminStatsOps.getAdminUserDetails(this.ctx, userId);
+  public getDashboardStats = (dayFilter?: number) =>
+    adminStatsOps.getDashboardStats(this.ctx, dayFilter);
+  public getAdminUsers = (search = '', page = 1, limit = 200) =>
+    adminStatsOps.getAdminUsers(this.ctx, search, page, limit);
+  public getAdminUserDetails = (userId: string) =>
+    adminStatsOps.getAdminUserDetails(this.ctx, userId);
   public deleteUser = (userId: string) => adminStatsOps.deleteUserRecord(this.ctx, userId);
   public adminResetUserPassword = (userId: string, newPassPlain: string) =>
     adminStatsOps.adminResetUserPassword(this.ctx, userId, newPassPlain);
@@ -619,19 +833,29 @@ class DataStore {
   // ==================== PUSH, NOTIFICATIONS, DEVICES, EVENTS ====================
 
   public getPushConfig = (): PushStaggerConfig => pushEventOps.getPushConfig(this.ctx);
-  public updatePushConfig = (patch: Partial<PushStaggerConfig>) => pushEventOps.updatePushConfig(this.ctx, patch);
+  public updatePushConfig = (patch: Partial<PushStaggerConfig>) =>
+    pushEventOps.updatePushConfig(this.ctx, patch);
   public getPwaSubscriptions = (onlyInstalledPwa = true) =>
     pushEventOps.getPwaSubscriptions(this.ctx, onlyInstalledPwa);
-  public upsertPwaSubscription = (input: Parameters<typeof pushEventOps.upsertPwaSubscription>[1]) =>
-    pushEventOps.upsertPwaSubscription(this.ctx, input);
-  public removePwaSubscription = (endpoint: string) => pushEventOps.removePwaSubscription(this.ctx, endpoint);
-  public unbindDeviceSubscriptions = (userId?: string | null, endpoint?: string | null, deviceId?: string | null) =>
-    pushEventOps.unbindDeviceSubscriptions(this.ctx, userId, endpoint, deviceId);
+  public upsertPwaSubscription = (
+    input: Parameters<typeof pushEventOps.upsertPwaSubscription>[1]
+  ) => pushEventOps.upsertPwaSubscription(this.ctx, input);
+  public removePwaSubscription = (endpoint: string) =>
+    pushEventOps.removePwaSubscription(this.ctx, endpoint);
+  public unbindDeviceSubscriptions = (
+    userId?: string | null,
+    endpoint?: string | null,
+    deviceId?: string | null
+  ) => pushEventOps.unbindDeviceSubscriptions(this.ctx, userId, endpoint, deviceId);
   public getLatestUnlockedChallenge = () => pushEventOps.getLatestUnlockedChallenge(this.ctx);
   public getUnstudiedAccountsWithPwa = () => pushEventOps.getUnstudiedAccountsWithPwa(this.ctx);
-  public getCompletedAccountsForCurrentDay = () => pushEventOps.getCompletedAccountsForCurrentDay(this.ctx);
-  public getPushCampaigns = (): PushCampaignRecord[] => pushEventOps.getPushCampaigns(this.ctx);
-  public addPushCampaign = (campaign: PushCampaignRecord) => pushEventOps.addPushCampaign(this.ctx, campaign);
+  public getCompletedAccountsForCurrentDay = () =>
+    pushEventOps.getCompletedAccountsForCurrentDay(this.ctx);
+  public getPushCampaigns = () => pushEventOps.getPushCampaigns(this.ctx);
+  public addPushCampaign = (campaign: PushCampaignRecord) =>
+    pushEventOps.addPushCampaign(this.ctx, campaign);
+  public updatePushCampaignProgress = (campaign: PushCampaignRecord) =>
+    pushEventOps.updatePushCampaignProgress(this.ctx, campaign);
   public addInAppNotification = (notif: InAppNotificationRecord) =>
     pushEventOps.addInAppNotification(this.ctx, notif);
   public addBatchInAppNotifications = (notifs: InAppNotificationRecord[]) =>
@@ -647,22 +871,22 @@ class DataStore {
   public getRecentInAppNotifications = (
     userId?: string | null,
     sinceMs = 0,
-    options?: { forPushPoll?: boolean; deviceId?: string | null }
+    options?: { forPushPoll?: boolean; deviceId?: string | null; userCreatedAt?: string }
   ) => pushEventOps.getRecentInAppNotifications(this.ctx, userId, sinceMs, options);
-  public sendPersonalizedNotification = (
-    payload: Parameters<typeof pushEventOps.sendPersonalizedNotification>[1]
-  ) => pushEventOps.sendPersonalizedNotification(this.ctx, payload);
   public getUserDevices = (userId: string, currentUa = ''): UserDeviceRecord[] =>
     pushEventOps.getUserDevices(this.ctx, userId, currentUa);
   public recordUserDevice = (userId: string, userAgent = '', ip = '') =>
     pushEventOps.recordUserDevice(this.ctx, userId, userAgent, ip);
   public removeUserDevice = (userId: string, deviceId: string) =>
     pushEventOps.removeUserDevice(this.ctx, userId, deviceId);
-  public getEvents = (onlyVisible = false): EventPopupItem[] => pushEventOps.getEvents(this.ctx, onlyVisible);
-  public getEventById = (id: string) => this.getEvents(false).find((e) => e.id === id);
-  public createEvent = (input: Partial<EventPopupItem>) => pushEventOps.createEvent(this.ctx, input);
-  public updateEvent = (id: string, patch: Partial<EventPopupItem>) => pushEventOps.updateEvent(this.ctx, id, patch);
-  public toggleEventVisibility = (id: string) => pushEventOps.toggleEventVisibility(this.ctx, id);
+  public getEvents = (onlyVisible = false): EventPopupItem[] =>
+    pushEventOps.getEvents(this.ctx, onlyVisible);
+  public createEvent = (input: Partial<EventPopupItem>) =>
+    pushEventOps.createEvent(this.ctx, input);
+  public updateEvent = (id: string, patch: Partial<EventPopupItem>) =>
+    pushEventOps.updateEvent(this.ctx, id, patch);
+  public toggleEventVisibility = (id: string) =>
+    pushEventOps.toggleEventVisibility(this.ctx, id);
   public deleteEvent = (id: string) => pushEventOps.deleteEvent(this.ctx, id);
   public resetEventsToDefault = () => pushEventOps.resetEventsToDefault(this.ctx);
 }

@@ -1,6 +1,6 @@
-import { resolveMediaUrl } from './clientApiFallback';
+import { resolveMediaUrl } from './apiClient';
 
-export interface ParsedMediaResource {
+interface ParsedMediaResource {
   kind: 'youtube' | 'vimeo' | 'gdrive' | 'video' | 'external';
   resolvedUrl: string;
   embedUrl?: string;
@@ -128,7 +128,7 @@ export function parseQuestionMediaUrl(rawUrl?: string): ParsedMediaResource | nu
   };
 }
 
-export interface DictionaryAudioLookupResult {
+interface DictionaryAudioLookupResult {
   word: string;
   audioUrl: string;
   ipa?: string;

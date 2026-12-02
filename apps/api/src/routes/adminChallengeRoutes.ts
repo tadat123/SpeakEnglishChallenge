@@ -1,22 +1,45 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { FastifyInstance } from 'fastify';
-import { store } from '../services/store.js';
+import { pipeline } from 'stream/promises';
+import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { QuestionItem, WorkplaceWordItem } from '@speak-right/shared';
+import { store, BulkImportQuestionRow } from '../services/store.js';
 import { pushService } from '../services/pushNotification.js';
+import {
+  adminQuestionSchema,
+  adminStartScheduleSchema,
+  adminUnlockDaySchema,
+} from '../utils/validators.js';
+
+const ALLOWED_MEDIA_EXTS = new Set([
+  '.mp3',
+  '.wav',
+  '.ogg',
+  '.m4a',
+  '.mp4',
+  '.webm',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.webp',
+  '.avif',
+]);
 
 export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: string) {
-  app.get(
+  app.get<{ Params: { dayNumber: string } }>(
     '/api/admin/challenges/:dayNumber',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
       const challenge = store.getChallengeByDay(dayNumber);
       if (!challenge) {
         return reply.status(404).send({ message: 'Không tìm thấy ngày thử thách.' });
       }
 
-      const activePlayers = store.getActiveSessionsForDay(dayNumber).map((s) => ({
+      const sessions = await store.getActiveSessionsForDay(dayNumber);
+      const activePlayers = sessions.map((s) => ({
         userId: s.userId,
         employeeId: s.employeeId,
         fullName: s.fullName,
@@ -35,20 +58,18 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.put(
+  app.put<{ Params: { dayNumber: string } }>(
     '/api/admin/challenges/:dayNumber/unlock',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
-      const body = request.body as {
-        title?: string;
-        dateLabel?: string;
-        unlockNow?: boolean;
-        lockMode?: 'GRACEFUL' | 'FORCE';
-        forceRevealed?: boolean;
-      };
+      const parsed = adminUnlockDaySchema.safeParse(request.body || {});
+      if (!parsed.success) {
+        return reply.status(400).send({ message: parsed.error.issues[0]?.message || 'Dữ liệu không hợp lệ.' });
+      }
+      const body = parsed.data;
 
-      const result = store.updateChallengeDay(dayNumber, body);
+      const result = await store.updateChallengeDay(dayNumber, body);
       if (!result.challenge) {
         return reply.status(404).send({ message: 'Không tìm thấy ngày thử thách.' });
       }
@@ -63,7 +84,7 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
       } else if (body.unlockNow === true) {
         const qStatus = pushService.getQueueStatus();
         if (!qStatus.sentToday.morningNewDay) {
-          pushCampaign = pushService.enqueueNewDayUnlocked(result.challenge);
+          pushCampaign = await pushService.enqueueNewDayUnlocked(result.challenge);
           msg = `🔓 Đã MỞ KHÓA ${result.challenge.title} & gửi thông báo bài mới (1 lần/ngày) chia đều tới ${pushCampaign.totalTargets} thiết bị PWA!`;
         } else {
           msg = `🔓 Đã MỞ KHÓA ${result.challenge.title} (Đã chặn gửi lặp thông báo vì hôm nay đã thông báo bài mới buổi sáng rồi!).`;
@@ -81,12 +102,12 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.put(
+  app.put<{ Params: { dayNumber: string }; Body: { forceRevealed?: boolean } }>(
     '/api/admin/challenges/:dayNumber/reveal',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
-      const body = (request.body || {}) as { forceRevealed?: boolean };
+      const body = request.body || {};
       const existing = store.getChallengeByDay(dayNumber);
       if (!existing) {
         return reply.status(404).send({ message: 'Không tìm thấy ngày thử thách.' });
@@ -96,7 +117,7 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
           message: `Day ${dayNumber} chưa mở khóa hoặc sự kiện chưa bắt đầu, chưa thể công bố hay ẩn đáp án.`,
         });
       }
-      const updated = store.toggleRevealResults(dayNumber, body.forceRevealed);
+      const updated = await store.toggleRevealResults(dayNumber, body.forceRevealed);
       if (!updated) {
         return reply.status(404).send({ message: 'Không tìm thấy ngày thử thách.' });
       }
@@ -111,14 +132,18 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  const handleConfigureTotalDays = async (request: any, reply: any) => {
-    const totalDaysRaw = Number(request.body?.totalDays);
+  const handleConfigureTotalDays = async (
+    request: FastifyRequest,
+    reply: FastifyReply
+  ) => {
+    const body = (request.body || {}) as { totalDays?: unknown };
+    const totalDaysRaw = Number(body.totalDays);
     if (!Number.isFinite(totalDaysRaw) || totalDaysRaw < 1 || totalDaysRaw > 90) {
       return reply.status(400).send({
         message: 'Tổng số ngày thử thách phải nằm trong khoảng từ 1 đến 90 ngày.',
       });
     }
-    const res = store.configureChallengeDays(totalDaysRaw);
+    const res = await store.configureChallengeDays(totalDaysRaw);
     const eventState = store.getChallengeEventState();
     return {
       ok: true,
@@ -129,21 +154,19 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     };
   };
 
-  app.put('/api/admin/challenges/total-days', { preHandler: [(app as any).requireAdmin] }, handleConfigureTotalDays);
-  app.post('/api/admin/challenges/total-days', { preHandler: [(app as any).requireAdmin] }, handleConfigureTotalDays);
+  app.put('/api/admin/challenges/total-days', { preHandler: [app.requireAdmin] }, handleConfigureTotalDays);
+  app.post('/api/admin/challenges/total-days', { preHandler: [app.requireAdmin] }, handleConfigureTotalDays);
 
   app.post(
     '/api/admin/challenges/start-schedule',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any) => {
-      const body = (request.body || {}) as {
-        totalDays?: number;
-        startFromDayNumber?: number;
-        startDateStr?: string;
-        lockPreviousDays?: boolean;
-        lockAllUntilStart?: boolean;
-      };
-      const res = store.startChallengeSchedule(body);
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      const parsed = adminStartScheduleSchema.safeParse(request.body || {});
+      if (!parsed.success) {
+        return reply.status(400).send({ message: parsed.error.issues[0]?.message || 'Dữ liệu lịch trình không hợp lệ.' });
+      }
+      const body = parsed.data;
+      const res = await store.startChallengeSchedule(body);
       const eventState = store.getChallengeEventState();
       const totalDays = res.totalDays || store.getChallenges().length;
       if (body.lockAllUntilStart) {
@@ -171,24 +194,24 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.post(
+  app.post<{ Params: { dayNumber: string } }>(
     '/api/admin/challenges/:dayNumber/questions',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
-      const body = request.body as any;
-
-      if (!body.promptText?.trim()) {
-        return reply.status(400).send({ message: 'Vui lòng nhập nội dung câu hỏi (promptText).' });
+      const parsed = adminQuestionSchema.safeParse(request.body || {});
+      if (!parsed.success) {
+        return reply.status(400).send({ message: parsed.error.issues[0]?.message || 'Vui lòng nhập nội dung câu hỏi (promptText).' });
       }
 
-      const qType = body.questionType || 'LISTEN_AND_CHOOSE';
+      const body = parsed.data;
+      const qType = body.questionType;
       const fillAnswer =
         qType === 'FILL_IN_THE_BLANK'
           ? String(body.targetWord || body.correctOptionId || '').trim()
           : String(body.targetWord || '').trim();
 
-      const created = store.addQuestionToDay(dayNumber, {
+      const created = await store.addQuestionToDay(dayNumber, {
         questionType: qType,
         categoryLabel: body.categoryLabel || 'Câu hỏi tùy chỉnh',
         promptText: body.promptText.trim(),
@@ -198,7 +221,7 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
         audioNote: body.audioNote || '',
         promptAudioUrl: body.promptAudioUrl?.trim() || undefined,
         promptVideoUrl: body.promptVideoUrl?.trim() || undefined,
-        options: qType === 'FILL_IN_THE_BLANK' ? [] : Array.isArray(body.options) ? body.options : [],
+        options: qType === 'FILL_IN_THE_BLANK' ? [] : Array.isArray(body.options) ? (body.options as QuestionItem['options']) : [],
         correctOptionId:
           qType === 'FILL_IN_THE_BLANK' ? fillAnswer.toLowerCase() : body.correctOptionId || 'A',
         explanation: body.explanation?.trim() || '',
@@ -216,19 +239,23 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.put(
+  app.put<{ Params: { dayNumber: string; questionId: string } }>(
     '/api/admin/challenges/:dayNumber/questions/:questionId',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
       const questionId = request.params.questionId;
-      const body = request.body as any;
+      const parsed = adminQuestionSchema.partial().safeParse(request.body || {});
+      if (!parsed.success) {
+        return reply.status(400).send({ message: parsed.error.issues[0]?.message || 'Dữ liệu câu hỏi không hợp lệ.' });
+      }
+      const body = parsed.data;
       const isFill = body.questionType === 'FILL_IN_THE_BLANK';
       const fillAnswer = isFill
         ? String(body.targetWord || body.correctOptionId || '').trim()
         : body.targetWord?.trim();
 
-      const updated = store.updateQuestionInDay(dayNumber, questionId, {
+      const updated = await store.updateQuestionInDay(dayNumber, questionId, {
         questionType: body.questionType,
         categoryLabel: body.categoryLabel,
         promptText: body.promptText,
@@ -238,8 +265,8 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
         audioNote: body.audioNote,
         promptAudioUrl: body.promptAudioUrl,
         promptVideoUrl: body.promptVideoUrl,
-        options: isFill ? [] : body.options,
-        correctOptionId: isFill ? fillAnswer.toLowerCase() : body.correctOptionId,
+        options: isFill ? [] : (body.options as QuestionItem['options'] | undefined),
+        correctOptionId: isFill ? (fillAnswer || '').toLowerCase() : body.correctOptionId,
         explanation: body.explanation,
         points: Number(body.points) || 10,
       });
@@ -255,12 +282,12 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.delete(
+  app.delete<{ Params: { dayNumber: string; questionId: string } }>(
     '/api/admin/challenges/:dayNumber/questions/:questionId',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
-      const ok = store.deleteQuestionFromDay(dayNumber, request.params.questionId);
+      const ok = await store.deleteQuestionFromDay(dayNumber, request.params.questionId);
       if (!ok) {
         return reply.status(404).send({ message: 'Không tìm thấy câu hỏi cần xóa.' });
       }
@@ -270,28 +297,31 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.post(
+  app.post<{ Params: { dayNumber: string } }>(
     '/api/admin/challenges/:dayNumber/clone-to-all',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any) => {
+    { preHandler: [app.requireAdmin] },
+    async (request) => {
       const dayNumber = Number(request.params.dayNumber);
-      const count = store.copyQuestionsToAllDays(dayNumber);
+      const count = await store.copyQuestionsToAllDays(dayNumber);
       return {
         message: `Đã đồng bộ bộ câu hỏi của Day ${dayNumber} sang ${count} ngày còn lại!`,
       };
     }
   );
 
-  app.put(
+  app.put<{
+    Params: { dayNumber: string };
+    Body: { q11Words?: WorkplaceWordItem[]; cloneToAllDays?: boolean };
+  }>(
     '/api/challenges/:dayNumber/q11-words',
-    { preHandler: [(app as any).requireAdmin], bodyLimit: 15 * 1024 * 1024 },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin], bodyLimit: 15 * 1024 * 1024 },
+    async (request, reply) => {
       const dayNumber = Number(request.params.dayNumber);
       const { q11Words, cloneToAllDays } = request.body || {};
       if (!Array.isArray(q11Words)) {
         return reply.status(400).send({ message: 'Danh sách từ vựng Câu 11 không hợp lệ.' });
       }
-      const updated = store.updateDayQ11Words(dayNumber, q11Words, Boolean(cloneToAllDays));
+      const updated = await store.updateDayQ11Words(dayNumber, q11Words, Boolean(cloneToAllDays));
       if (!updated) {
         return reply.status(404).send({ message: 'Không tìm thấy ngày thử thách.' });
       }
@@ -305,33 +335,16 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
     }
   );
 
-  app.get(
-    '/api/admin/challenges/export-template-csv',
-    { preHandler: [(app as any).requireAdmin] },
-    async (_request: any, reply) => {
-      const csvHeader =
-        'DayNumber,OrderIndex,QuestionType,CategoryLabel,PromptText,StatementText,TargetWord,OptionA,OptionB,OptionC,OptionD,CorrectOption,Explanation,Points,PromptAudioUrl,PromptVideoUrl';
-
-      const sampleRows = [
-        '1,1,CHOOSE_AUDIO,Phát âm chuẩn,"Từ ""Approval"" được phát âm như thế nào? Nghe các phương án và chọn cách phát âm chuẩn nhất.",,/əˈpruːvəl/,Approval,Approval (sai trọng âm),Approval (sai âm cuối),,A,"Từ \'Approval\' có trọng âm rơi vào âm tiết thứ 2 (/əˈpruːvəl/).",10,,',
-        '1,2,TRUE_FALSE,True / False,"Nghe câu sau và xác định nhận định là Đúng hay Sai:","\'Schedule\' chỉ có 1 cách phát âm duy nhất trong tiếng Anh quốc tế.",schedule,True – Đúng,False – Sai,,,B,"Sai vì từ \'schedule\' có 2 cách đọc chuẩn: /ˈskedʒuːl/ (Mỹ) và /ˈʃedʒuːl/ (Anh).",10,,',
-        '1,3,LISTEN_AND_CHOOSE,Nghe & Chọn đáp án,"Nghe đoạn âm thanh sau và chọn từ được nhắc tới trong ngữ cảnh công việc.",,collaboration,collaboration,corporation,celebration,,A,"Từ được phát âm trong đoạn audio là \'collaboration\' (sự hợp tác).",10,,',
-        '1,4,VOCAB_MEANING,Từ vựng công sở,"Trong môi trường doanh nghiệp, từ viết tắt \'KPI\' có nghĩa là gì?",,KPI,Key Performance Indicator,Knowledge Process Integration,Key Project Initiative,Key Product Index,A,"KPI là viết tắt của Key Performance Indicator (Chỉ số đo lường hiệu quả công việc cốt lõi).",10,,',
-        '1,5,FILL_IN_THE_BLANK,Điền từ vựng,"Điền từ tiếng Anh tương ứng với định nghĩa và phiên âm sau:","/ˌrekəˈmend/ (Đưa ra gợi ý, giới thiệu giải pháp)",recommend,,,,recommend,"Từ đúng chính tả là \'recommend\' (2 chữ \'m\' và 1 chữ \'c\').",10,,',
-        '2,1,LISTEN_AND_CHOOSE,Phát âm công sở,"Chọn cách phát âm đúng của từ ""Deadline"".",,deadline,Deadline (/ˈdedlaɪn/),Dead line (/ded ˈlaɪn/),Deline (/ˈdiːlaɪn/),,A,"Trọng âm rơi vào âm tiết đầu tiên /ˈdedlaɪn/.",10,,',
-      ];
-
-      const csvContent = '\uFEFF' + [csvHeader, ...sampleRows].join('\r\n');
-      reply.header('Content-Type', 'text/csv; charset=utf-8');
-      reply.header('Content-Disposition', 'attachment; filename="SpeakRight_Questions_Template.csv"');
-      return reply.send(csvContent);
-    }
-  );
-
-  app.post(
+  app.post<{
+    Body: {
+      questions?: BulkImportQuestionRow[];
+      mode?: 'overwrite' | 'append';
+      targetDayNumber?: number;
+    };
+  }>(
     '/api/admin/challenges/bulk-import',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const { questions, mode, targetDayNumber } = request.body || {};
       if (!Array.isArray(questions) || questions.length === 0) {
         return reply
@@ -339,7 +352,7 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
           .send({ message: 'Danh sách câu hỏi cần nhập không hợp lệ hoặc đang rỗng.' });
       }
 
-      const result = store.bulkImportQuestions(questions, {
+      const result = await store.bulkImportQuestions(questions, {
         mode: mode === 'append' ? 'append' : 'overwrite',
         targetDayNumber: targetDayNumber ? Number(targetDayNumber) : undefined,
       });
@@ -353,17 +366,52 @@ export function registerAdminChallengeRoutes(app: FastifyInstance, uploadsDir: s
 
   app.post(
     '/api/admin/upload-media',
-    { bodyLimit: 35 * 1024 * 1024, preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
-      const { filename, base64Data } = request.body as { filename: string; base64Data: string };
+    { bodyLimit: 35 * 1024 * 1024, preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      // 1. Streaming multipart upload (recommended)
+      if (typeof (request as any).isMultipart === 'function' && (request as any).isMultipart()) {
+        const part = await (request as any).file();
+        if (!part) {
+          return reply.status(400).send({ message: 'Thiếu dữ liệu file tải lên.' });
+        }
+        const ext = path.extname(part.filename || '').toLowerCase();
+        if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+          part.file.resume();
+          return reply.status(400).send({
+            message: `Định dạng file "${ext || 'không xác định'}" không được phép! Chỉ hỗ trợ MP3, WAV, OGG, M4A, MP4, WEBM, JPG, PNG, GIF, WEBP, AVIF.`,
+          });
+        }
+        const safeName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+        const destPath = path.join(uploadsDir, safeName);
+        await pipeline(part.file, fs.createWriteStream(destPath));
+        return {
+          message: 'Tải file media lên thành công!',
+          url: `/api/uploads/${safeName}`,
+        };
+      }
+
+      // 2. JSON Base64 fallback (backward-compatible)
+      const { filename, base64Data } = (request.body || {}) as {
+        filename?: string;
+        base64Data?: string;
+      };
       if (!filename || !base64Data) {
         return reply.status(400).send({ message: 'Thiếu dữ liệu file tải lên.' });
       }
 
-      const ext = path.extname(filename).toLowerCase() || '.mp3';
+      const ext = path.extname(filename).toLowerCase();
+      if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+        return reply.status(400).send({
+          message: `Định dạng file "${ext || 'không xác định'}" không được phép! Chỉ hỗ trợ MP3, WAV, OGG, M4A, MP4, WEBM, JPG, PNG, GIF, WEBP, AVIF.`,
+        });
+      }
+
       const safeName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
       const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
-      fs.writeFileSync(path.join(uploadsDir, safeName), Buffer.from(cleanBase64, 'base64'));
+      await fs.promises.writeFile(
+        path.join(uploadsDir, safeName),
+        Buffer.from(cleanBase64, 'base64')
+      );
 
       return {
         message: 'Tải file media lên thành công!',

@@ -22,6 +22,7 @@ import {
   parseAdminRoute,
 } from '../utils/adminRoutes';
 import { Lang } from '../utils/i18n';
+import { apiFetch } from '../utils/apiClient';
 import { EventPopupItem } from './SpeakRightEventsPopup';
 import { AdminChallengesTab } from './admin/AdminChallengesTab';
 import { AdminDashboardStatsTab } from './admin/AdminDashboardStatsTab';
@@ -124,11 +125,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const textPrimary = darkMode ? 'text-white' : 'text-slate-900';
   const textSecondary = darkMode ? 'text-slate-400' : 'text-slate-500';
 
-  const headers = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-
   const showMessage = (msg: string, isErr = false) => {
     if (isErr) {
       setErrorToast(msg);
@@ -141,9 +137,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const fetchPushStatus = async (syncInputs = false) => {
     try {
-      const res = await fetch('/api/admin/push/status', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await apiFetch('/api/admin/push/status', { token });
       if (res.ok) {
         const data = await res.json();
         setPushStatus(data);
@@ -166,9 +160,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const fetchSecurityStats = async () => {
     try {
-      const res = await fetch('/api/admin/security/stats', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await apiFetch('/api/admin/security/stats', { token });
       if (res.ok) {
         const data = await res.json();
         setSecurityStats(data);
@@ -180,9 +172,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleUnbanIp = async (ip: string) => {
     try {
-      const res = await fetch('/api/admin/security/unban', {
+      const res = await apiFetch('/api/admin/security/unban', {
         method: 'POST',
-        headers,
+        token,
         body: JSON.stringify({ ip }),
       });
       if (res.ok) {
@@ -197,9 +189,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const fetchDashboardStats = async (day = selectedStatDay) => {
     try {
-      const res = await fetch(`/api/admin/dashboard/stats?day=${day}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await apiFetch(`/api/admin/dashboard/stats?day=${day}`, { token });
       if (res.ok) {
         const data = await res.json();
         setDashboardStats(data);
@@ -212,9 +202,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const fetchAdminUsers = async () => {
     try {
       const q = encodeURIComponent(userSearch);
-      const res = await fetch(`/api/admin/users?search=${q}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await apiFetch(`/api/admin/users?search=${q}`, { token });
       if (res.ok) {
         const data = await res.json();
         const users = data.users || [];
@@ -231,8 +219,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const fetchAdminEvents = async () => {
     setLoadingEvents(true);
     try {
-      const res = await fetch('/api/admin/events', {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await apiFetch('/api/admin/events', {
+        token,
         cache: 'no-store',
       });
       if (res.ok) {
@@ -253,16 +241,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     fetchDashboardStats(selectedStatDay);
     fetchAdminUsers();
     fetchAdminEvents();
-    fetch('/api/admin/users?search=', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((r) => r.json())
-      .then((d) => {
-        if (Array.isArray(d?.users)) {
-          setAllUsersList(d.users);
-        }
-      })
-      .catch(() => null);
   }, []);
 
   useEffect(() => {
@@ -276,14 +254,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [adminSubTab]);
 
   useEffect(() => {
-    fetchPushStatus(true);
-    fetchSecurityStats();
-    const interval = setInterval(() => {
-      fetchPushStatus(false);
+    if (adminSubTab !== 'notifications' && adminSubTab !== 'security') {
+      return;
+    }
+    if (adminSubTab === 'notifications') {
+      fetchPushStatus(true);
+    }
+    if (adminSubTab === 'security') {
       fetchSecurityStats();
-    }, 2000);
+    }
+    const interval = setInterval(() => {
+      if (adminSubTab === 'notifications') {
+        fetchPushStatus(false);
+      }
+      if (adminSubTab === 'security') {
+        fetchSecurityStats();
+      }
+    }, 5000);
     return () => clearInterval(interval);
-  }, []);
+  }, [adminSubTab]);
 
   const originalTitleRef = useRef<string>(typeof document !== 'undefined' ? document.title : '');
 

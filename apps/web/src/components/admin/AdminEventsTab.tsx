@@ -11,7 +11,12 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { resolveMediaUrl } from '../../utils/clientApiFallback';
+import {
+  apiFetch,
+  dataUrlToBlob,
+  resolveMediaUrl,
+  uploadMediaFile,
+} from '../../utils/apiClient';
 import { EventPopupItem } from '../SpeakRightEventsPopup';
 import { appDialog } from '../AppDialogProvider';
 import { compressImageIfNeeded } from './adminTypes';
@@ -58,9 +63,9 @@ export const AdminEventsTab: React.FC<AdminEventsTabProps> = ({
   const handleToggleEvent = async (ev: EventPopupItem) => {
     setTogglingEventId(ev.id);
     try {
-      const res = await fetch(`/api/admin/events/${ev.id}/toggle`, {
+      const res = await apiFetch(`/api/admin/events/${ev.id}/toggle`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        token,
       });
       if (res.ok) {
         const data = await res.json();
@@ -139,12 +144,9 @@ export const AdminEventsTab: React.FC<AdminEventsTabProps> = ({
         : `/api/admin/events/${editingEvent.id}`;
       const method = isCreatingEvent ? 'POST' : 'PUT';
 
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        token,
         body: JSON.stringify(editingEvent),
       });
 
@@ -175,9 +177,9 @@ export const AdminEventsTab: React.FC<AdminEventsTabProps> = ({
 
   const handleDeleteEvent = async (id: string) => {
     try {
-      const res = await fetch(`/api/admin/events/${id}`, {
+      const res = await apiFetch(`/api/admin/events/${id}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
+        token,
       });
       if (res.ok) {
         const data = await res.json();
@@ -208,9 +210,9 @@ export const AdminEventsTab: React.FC<AdminEventsTabProps> = ({
     });
     if (!confirmed) return;
     try {
-      const res = await fetch('/api/admin/events/reset', {
+      const res = await apiFetch('/api/admin/events/reset', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        token,
       });
       if (res.ok) {
         const data = await res.json();
@@ -246,22 +248,10 @@ export const AdminEventsTab: React.FC<AdminEventsTabProps> = ({
       setEditingEvent((prev) => (prev ? { ...prev, img: base64Data } : null));
 
       try {
-        const res = await fetch('/api/admin/upload-media', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            filename: file.name,
-            base64Data,
-          }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.url) {
-            setEditingEvent((prev) => (prev ? { ...prev, img: data.url } : null));
-          }
+        const blob = await dataUrlToBlob(base64Data);
+        const data = await uploadMediaFile(blob, file.name, token);
+        if (data?.url) {
+          setEditingEvent((prev) => (prev ? { ...prev, img: data.url } : null));
         }
       } catch {
         // Giữ base64Data đã nén trong editingEvent.img nếu upload file rời bị nghẽn mạng

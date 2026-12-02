@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { apiFetch } from '../utils/apiClient';
 import {
   checkForAppUpdate,
   getNotificationPermissionState,
@@ -37,8 +38,8 @@ export function usePwaAndCountdowns({
   const [midnightCountdown, setMidnightCountdown] = useState<string>('00:00:00');
   const [eventCountdown, setEventCountdown] = useState<string>('');
   const [pwaUpdateReady, setPwaUpdateReady] = useState<boolean>(false);
-  const lastServerBootTimeRef = useRef<string | null>(null);
-  const lastDbMtimeRef = useRef<number | null>(null);
+  const lastApiVersionRef = useRef<string | null>(null);
+  const lastStateVersionRef = useRef<number | null>(null);
 
   const [lastReadNotifTime, setLastReadNotifTime] = useState<number>(() => {
     const saved = localStorage.getItem(getLastReadNotifKey(user?.id));
@@ -200,6 +201,10 @@ export function usePwaAndCountdowns({
         if (VALID_TABS.includes(cleanTab)) {
           onNavigateTab(cleanTab);
         }
+      } else if (data.type === 'PWA_SUBSCRIPTION_CHANGED') {
+        if (isAuthenticated) {
+          syncAndSubscribePwaPush({ user, token, askPermission: false });
+        }
       }
     };
 
@@ -224,29 +229,33 @@ export function usePwaAndCountdowns({
       if (!isAuthenticated || !token || !user?.id) return;
 
       try {
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/push/poll?since=${lastPollTime}&deviceId=${encodeURIComponent(deviceId)}`,
           {
-            headers: { Authorization: `Bearer ${token}` },
+            token,
             cache: 'no-store',
           }
         );
         if (!res.ok) return;
         const data = await res.json();
 
-        if (data.serverBootTime) {
-          if (lastServerBootTimeRef.current && lastServerBootTimeRef.current !== data.serverBootTime) {
-            console.log('[PWA Sync] Backend vừa khởi động lại / cập nhật mới. Đang đồng bộ lại dữ liệu...');
-            onRefreshData();
+        let needsRefresh = false;
+        if (data.apiVersion) {
+          if (lastApiVersionRef.current && lastApiVersionRef.current !== data.apiVersion) {
+            console.log('[PWA Sync] API phiên bản mới được phát hành. Đang đồng bộ lại dữ liệu...');
+            needsRefresh = true;
           }
-          lastServerBootTimeRef.current = data.serverBootTime;
+          lastApiVersionRef.current = data.apiVersion;
         }
-        if (data.dbMtime) {
-          if (lastDbMtimeRef.current && lastDbMtimeRef.current !== data.dbMtime) {
+        if (typeof data.stateVersion === 'number') {
+          if (lastStateVersionRef.current !== null && lastStateVersionRef.current !== data.stateVersion) {
             console.log('[PWA Sync] Dữ liệu Backend vừa được cập nhật. Đang đồng bộ lại dữ liệu...');
-            onRefreshData();
+            needsRefresh = true;
           }
-          lastDbMtimeRef.current = data.dbMtime;
+          lastStateVersionRef.current = data.stateVersion;
+        }
+        if (needsRefresh) {
+          onRefreshData();
         }
 
         const notifs = Array.isArray(data.notifications) ? data.notifications : [];

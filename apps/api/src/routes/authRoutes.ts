@@ -8,6 +8,7 @@ import {
   loginSchema,
   registerSchema,
   resetPasswordSchema,
+  verifyOtpSchema,
 } from '../utils/validators.js';
 
 export function registerAuthRoutes(app: FastifyInstance) {
@@ -25,10 +26,10 @@ export function registerAuthRoutes(app: FastifyInstance) {
 
       const { employeeId, fullName, email, phone, password } = parsed.data;
 
-      if (store.findUserByIdentifier(employeeId)) {
+      if (await store.findUserByIdentifier(employeeId)) {
         return reply.status(409).send({ message: `Số GEN ${employeeId} đã được đăng ký trên hệ thống!` });
       }
-      if (store.findUserByIdentifier(email)) {
+      if (await store.findUserByIdentifier(email)) {
         return reply.status(409).send({ message: `Địa chỉ Gmail ${email} đã được sử dụng!` });
       }
 
@@ -89,7 +90,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
         });
       }
 
-      const user = store.findUserByIdentifier(identifier);
+      const user = await store.findUserByIdentifier(identifier);
       if (!user) {
         return reply.status(401).send({ message: 'Không tìm thấy tài khoản với Số GEN hoặc Gmail này.' });
       }
@@ -137,11 +138,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       }
 
       const { email, employeeId, theme } = parsed.data;
-      let user = store.findUserByIdentifier(email);
-      if (!user) {
-        await store.syncFromPostgres();
-        user = store.findUserByIdentifier(email);
-      }
+      const user = await store.findUserByIdentifier(email);
 
       if (!user) {
         return reply.status(404).send({
@@ -159,19 +156,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       const resetToken = crypto.randomBytes(24).toString('hex');
       const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-      user.resetOtpCode = otpCode;
-      user.resetToken = resetToken;
-      user.resetExpiresAt = expiresAt;
-      store.save();
-
-      if (store.getPrisma()) {
-        try {
-          await store.getPrisma()!.user.update({
-            where: { id: user.id },
-            data: { resetOtpCode: otpCode, resetToken, resetExpiresAt: new Date(expiresAt) },
-          });
-        } catch {}
-      }
+      await store.updateUserResetCredentials(user.id, otpCode, resetToken, expiresAt);
 
       const rawFrontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
       const cleanFrontendUrl = rawFrontendUrl.replace(/\/+$/, '').replace(/#.*$/, '').replace(/\/+$/, '');
@@ -205,16 +190,13 @@ export function registerAuthRoutes(app: FastifyInstance) {
       config: { rateLimit: { max: 15, timeWindow: '15 minutes' } },
     },
     async (request, reply) => {
-      const { email, otpOrToken } = (request.body || {}) as { email?: string; otpOrToken?: string };
-      if (!email?.trim() || !otpOrToken?.trim()) {
-        return reply.status(400).send({ message: 'Vui lòng nhập đầy đủ Gmail và mã xác thực OTP 6 số!' });
+      const parsed = verifyOtpSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ message: parsed.error.issues[0]?.message });
       }
 
-      let user = store.findUserByIdentifier(email.trim());
-      if (!user) {
-        await store.syncFromPostgres();
-        user = store.findUserByIdentifier(email.trim());
-      }
+      const { email, otpOrToken } = parsed.data;
+      const user = await store.findUserByIdentifier(email);
 
       if (!user || !user.resetExpiresAt || (!user.resetOtpCode && !user.resetToken)) {
         return reply.status(400).send({ message: 'Yêu cầu đặt lại mật khẩu không tồn tại hoặc đã hết hạn.' });
@@ -224,7 +206,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
         return reply.status(400).send({ message: 'Mã xác thực OTP đã hết hạn (quá 15 phút). Vui lòng yêu cầu mã mới!' });
       }
 
-      const isMatched = user.resetOtpCode === otpOrToken.trim() || user.resetToken === otpOrToken.trim();
+      const isMatched = user.resetOtpCode === otpOrToken || user.resetToken === otpOrToken;
       if (!isMatched) {
         return reply.status(400).send({ message: 'Mã xác thực OTP không chính xác. Vui lòng kiểm tra lại email!' });
       }
@@ -247,19 +229,14 @@ export function registerAuthRoutes(app: FastifyInstance) {
         return reply.status(400).send({ message: parsed.error.issues[0]?.message });
       }
 
-      const { email, otpOrToken, newPassword, confirmPassword } = parsed.data as any;
+      const { email, otpOrToken, newPassword, confirmPassword } = parsed.data;
       if (confirmPassword && confirmPassword !== newPassword) {
         return reply.status(400).send({
           message: 'Mật khẩu xác nhận không trùng khớp với mật khẩu mới. Vui lòng kiểm tra lại!',
         });
       }
 
-      let user = store.findUserByIdentifier(email);
-      if (!user) {
-        await store.syncFromPostgres();
-        user = store.findUserByIdentifier(email);
-      }
-
+      const user = await store.findUserByIdentifier(email);
       if (!user || !user.resetExpiresAt) {
         return reply.status(400).send({ message: 'Yêu cầu đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
       }
@@ -268,7 +245,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
         return reply.status(400).send({ message: 'Mã xác thực OTP / Link đã hết hạn (quá 15 phút). Vui lòng lấy mã mới!' });
       }
 
-      const isMatched = user.resetOtpCode === otpOrToken.trim() || user.resetToken === otpOrToken.trim();
+      const isMatched = user.resetOtpCode === otpOrToken || user.resetToken === otpOrToken;
       if (!isMatched) {
         return reply.status(400).send({ message: 'Mã xác thực OTP hoặc đường dẫn khôi phục không chính xác!' });
       }
@@ -283,20 +260,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       }
 
       const newHash = await bcrypt.hash(newPassword, 10);
-      user.passwordHash = newHash;
-      user.resetOtpCode = null;
-      user.resetToken = null;
-      user.resetExpiresAt = null;
-      store.save();
-
-      if (store.getPrisma()) {
-        try {
-          await store.getPrisma()!.user.update({
-            where: { id: user.id },
-            data: { passwordHash: newHash, resetOtpCode: null, resetToken: null, resetExpiresAt: null },
-          });
-        } catch {}
-      }
+      await store.updateUserPassword(user.id, newHash);
 
       return {
         message: 'Đặt lại mật khẩu thành công! Bạn có thể đăng nhập ngay bằng mật khẩu mới.',

@@ -136,7 +136,7 @@ function createZipArchive(files: Array<{ name: string; content: string }>): Uint
   return out;
 }
 
-export interface XlsxTemplateRow {
+interface XlsxTemplateRow {
   dayNumber: number;
   orderIndex: number;
   questionType: string;

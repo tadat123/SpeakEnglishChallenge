@@ -4,10 +4,12 @@ import {
   ChevronLeft,
   Clock,
   Lock,
+  Mic,
   Star,
   Volume2,
   XCircle,
 } from 'lucide-react';
+import { resolveMediaUrl } from '../../utils/apiClient';
 import {
   SharedThemeProps,
   TabType,
@@ -26,11 +28,11 @@ interface QuizResultViewProps extends SharedThemeProps {
   setShowDetailedReview: (v: boolean) => void;
   onOpenAuth: (mode: 'login' | 'register', notice?: string) => void;
   onNavigateTab: (tab: TabType) => void;
-  onSpeak: (id: string, textToSpeak: string, audioUrl?: string) => void;
+  onSpeak: (id: string, textToSpeak: string, audioUrl?: string, ttsToken?: string) => void;
 }
 
 export const QuizResultView: React.FC<QuizResultViewProps> = ({
-  quizResult,
+  quizResult: rawQuizResult,
   isGuest,
   user,
   totalDays,
@@ -50,9 +52,116 @@ export const QuizResultView: React.FC<QuizResultViewProps> = ({
   t,
   L,
 }) => {
+  const quizResult =
+    adminPreviewResult && rawQuizResult?.adminPreview
+      ? { ...rawQuizResult, ...rawQuizResult.adminPreview }
+      : rawQuizResult;
+
+  const q11Data = quizResult?.q11Pronunciation || rawQuizResult?.q11Pronunciation || null;
+  const q11WordResults: any[] = Array.isArray(q11Data?.wordResults) ? q11Data.wordResults : [];
+  const q11RecordedCount = q11WordResults.filter((w) => Boolean(w?.recordedAudioUrl)).length;
+
+  const renderQ11ReplaySection = () => {
+    if (!q11Data || (!q11Data.submitted && q11RecordedCount === 0)) return null;
+
+    return (
+      <div className={`my-5 p-4 rounded-2xl border text-left space-y-3 ${subCardBg}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-black text-xs sm:text-sm text-indigo-600 dark:text-indigo-300 flex items-center gap-1.5">
+            <Mic className="w-4 h-4 shrink-0" />
+            <span>
+              {L(
+                'Bản thu âm luyện phát âm Câu 11 của bạn',
+                'Your Q11 Pronunciation Recordings',
+                '문항 11 나의 발음 녹음 다시 듣기'
+              )}
+            </span>
+          </div>
+          <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-400/30">
+            {q11RecordedCount}/{q11WordResults.length || 5}{' '}
+            {L('từ đã thu', 'recorded', '녹음됨')}
+          </span>
+        </div>
+
+        {q11Data.aiSummaryFeedback && (
+          <p className={`text-xs leading-relaxed ${textSecondary}`}>
+            {q11Data.aiSummaryFeedback}
+          </p>
+        )}
+
+        {q11WordResults.length > 0 && (
+          <div className="space-y-2">
+            {q11WordResults.map((w: any, idx: number) => {
+              const recSrc = w.recordedAudioUrl ? resolveMediaUrl(w.recordedAudioUrl) : '';
+              return (
+                <div
+                  key={w.wordId ?? idx}
+                  className={`p-3 rounded-xl border space-y-2 ${
+                    darkMode
+                      ? 'bg-slate-900/75 border-slate-700/80'
+                      : 'bg-white border-slate-200/90'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="w-5 h-5 rounded-md bg-indigo-600 text-white text-[10px] font-black inline-flex items-center justify-center">
+                        {idx + 1}
+                      </span>
+                      <span className={`text-xs sm:text-sm font-black ${textPrimary}`}>
+                        {w.word}
+                      </span>
+                      {w.ipa && (
+                        <span className="text-[11px] font-mono font-bold text-blue-600 dark:text-blue-300">
+                          {w.ipa}
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onSpeak(`q11-res-${idx}-${w.word}`, w.word, w.audioUrl)}
+                      className="px-2.5 py-1 rounded-lg bg-blue-600/10 hover:bg-blue-600 hover:text-white text-blue-600 dark:text-blue-300 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>{L('Nghe mẫu', 'Model', '원어민')}</span>
+                    </button>
+                  </div>
+
+                  {recSrc ? (
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
+                      <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                        🎧 {L('Giọng bạn', 'Your voice', '내 녹음')}
+                        {w.recordedDurationSec ? ` (${w.recordedDurationSec}s)` : ''}:
+                      </span>
+                      <audio
+                        controls
+                        playsInline
+                        preload="metadata"
+                        src={recSrc}
+                        className="w-full h-9"
+                      />
+                    </div>
+                  ) : (
+                    <div className={`text-[11px] italic ${textSecondary}`}>
+                      {L(
+                        'Chưa thu âm từ này.',
+                        'No recording saved for this word.',
+                        '이 단어는 녹음하지 않았습니다.'
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="max-w-2xl mx-auto">
-      {!quizResult.resultsRevealed && !adminPreviewResult ? (
+      {!rawQuizResult.resultsRevealed && !adminPreviewResult ? (
         <div className={`rounded-3xl shadow-xl border p-6 text-center ${cardBg}`}>
           <div className="w-16 h-16 mx-auto rounded-3xl bg-blue-100 text-blue-600 flex items-center justify-center mb-3">
             <Clock className="w-9 h-9" />
@@ -116,18 +225,7 @@ export const QuizResultView: React.FC<QuizResultViewProps> = ({
             </div>
           </div>
 
-          {quizResult.q11Pronunciation?.submitted && (
-            <div className={`mb-5 p-4 rounded-2xl border text-left text-xs space-y-1.5 ${subCardBg}`}>
-              <div className="font-black text-indigo-600">
-                {L(
-                  '🎙️ Đã hoàn thành tự luyện phát âm Câu 11 (Không tính điểm):',
-                  '🎙️ Completed Q11 Pronunciation Practice (Untimed):',
-                  '🎙️ 11번 문항 발음 연습 완료 (점수 미반영):'
-                )}
-              </div>
-              <p className={textSecondary}>{quizResult.q11Pronunciation.aiSummaryFeedback}</p>
-            </div>
-          )}
+          {renderQ11ReplaySection()}
 
           {isGuest && (
             <div className="my-5 p-4 sm:p-5 rounded-3xl border text-center space-y-3 bg-gradient-to-br from-amber-500/20 via-orange-500/15 to-blue-500/15 border-amber-400">
@@ -280,6 +378,8 @@ export const QuizResultView: React.FC<QuizResultViewProps> = ({
             </div>
           </div>
 
+          {renderQ11ReplaySection()}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
               onClick={() => {
@@ -353,6 +453,8 @@ export const QuizResultView: React.FC<QuizResultViewProps> = ({
               </div>
             ))}
           </div>
+
+          {renderQ11ReplaySection()}
         </div>
       )}
     </div>

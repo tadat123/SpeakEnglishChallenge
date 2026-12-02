@@ -7,6 +7,7 @@ import {
   Sun,
   Moon,
 } from 'lucide-react';
+import { apiFetch } from '../utils/apiClient';
 import {
   checkPasswordStrength,
   isSamsungDomain,
@@ -18,6 +19,7 @@ import { Lang, TRANSLATIONS } from '../utils/i18n';
 import { ResponsiveBackground } from './LayoutDecor';
 import { AuthLoginRegisterViews } from './auth/AuthLoginRegisterViews';
 import { AuthRecoveryViews } from './auth/AuthRecoveryViews';
+import { TermsPolicyModal } from './auth/TermsPolicyModal';
 
 interface AuthScreenProps {
   onAuthSuccess: (token: string, user: any) => void;
@@ -66,6 +68,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState('');
+  const [agreedTerms, setAgreedTerms] = useState(false);
+  const [showTermsModal, setShowTermsModal] = useState(false);
 
   const [otpOrToken, setOtpOrToken] = useState(initialToken);
   const [isMagicLinkVerified, setIsMagicLinkVerified] = useState<boolean>(
@@ -138,9 +142,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setSuccessMsg('');
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: idToUse, password: passToUse }),
       });
       const data = await res.json();
@@ -178,11 +181,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return setErrorMsg(L('Mật khẩu cần đủ 8 ký tự: Chữ HOA, thường, số và ký tự đặc biệt!', 'Password must be 8+ chars with uppercase, lowercase, number and special char!', '비밀번호는 대소문자, 숫자, 특수문자를 포함한 8자 이상이어야 합니다!'));
     }
 
+    if (!agreedTerms) {
+      return setErrorMsg(
+        L(
+          'Vui lòng đọc và tích chọn đồng ý với Chính sách & Điều khoản sử dụng trước khi đăng ký!',
+          'Please read and agree to the Privacy Policy & Terms of Use before registering!',
+          '회원가입 전에 개인정보 처리방침 및 이용약관을 확인하고 동의해 주세요!'
+        )
+      );
+    }
+
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await apiFetch('/api/auth/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ employeeId, fullName, email, password }),
       });
       const data = await res.json();
@@ -206,9 +218,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/forgot-password', {
+      const res = await apiFetch('/api/auth/forgot-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email,
           employeeId: employeeId.length === 8 ? employeeId : undefined,
@@ -274,9 +285,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/verify-otp', {
+      const res = await apiFetch('/api/auth/verify-otp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, otpOrToken: cleanOtp }),
       });
       const data = await res.json();
@@ -344,9 +354,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/reset-password', {
+      const res = await apiFetch('/api/auth/reset-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, otpOrToken: otpOrToken.trim(), newPassword, confirmPassword }),
       });
       const data = await res.json();
@@ -578,6 +587,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 setShowPassword={setShowPassword}
                 hasSamsungWarning={hasSamsungWarning}
                 pwdCriteria={pwdCriteria}
+                agreedTerms={agreedTerms}
+                setAgreedTerms={setAgreedTerms}
+                onOpenTerms={() => setShowTermsModal(true)}
                 loading={loading}
                 setErrorMsg={setErrorMsg}
                 setSuccessMsg={setSuccessMsg}
@@ -673,6 +685,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
         </div>
       </div>
+
+      <TermsPolicyModal
+        show={showTermsModal}
+        lang={lang}
+        darkMode={darkMode}
+        onClose={() => setShowTermsModal(false)}
+        onAgree={() => {
+          setAgreedTerms(true);
+          setShowTermsModal(false);
+          setErrorMsg('');
+        }}
+      />
     </div>
   );
 };

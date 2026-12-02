@@ -19,27 +19,10 @@ import {
   Zap,
   ExternalLink,
 } from 'lucide-react';
-import { Lang } from '../utils/i18n';
-import { resolveMediaUrl } from '../utils/clientApiFallback';
+import type { EventPopupItem, Lang } from '@speak-right/shared';
+import { resolveMediaUrl } from '../utils/apiClient';
 
-export interface EventPopupItem {
-  id: string;
-  orderIndex: number;
-  num: string;
-  titleA: string;
-  titleB?: string;
-  titleC: string;
-  desc: string;
-  img: string;
-  iconName?: string;
-  chips: string[];
-  note?: string;
-  more?: string[];
-  themeColor: 'amber' | 'blue' | 'purple' | 'emerald' | 'rose' | 'indigo';
-  actionType: 'expand' | 'daily' | 'link';
-  actionUrl?: string;
-  isVisible: boolean;
-}
+export type { EventPopupItem };
 
 interface SpeakRightEventsPopupProps {
   lang?: Lang;

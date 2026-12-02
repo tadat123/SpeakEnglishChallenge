@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import webpush from 'web-push';
+import { getVietnamDateAndHour } from '@speak-right/shared';
+import type { DailyChallengeItem } from '@speak-right/shared';
 import {
   store,
   PushNotificationType,
@@ -9,7 +11,7 @@ import {
   PwaPushSubscriptionRecord,
   PushCampaignRecord,
 } from './store.js';
-import { DailyChallengeItem } from './seedData.js';
+import { redisService } from './redisClient.js';
 
 interface VapidKeysFile {
   publicKey: string;
@@ -42,12 +44,34 @@ const resolveDataDir = () => {
 
 const DATA_DIR = resolveDataDir();
 const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT?.trim() || 'mailto:admin.speakright@gmail.com';
+const hasEnvVapidKeys = Boolean(
+  process.env.VAPID_PUBLIC_KEY?.trim() && process.env.VAPID_PRIVATE_KEY?.trim()
+);
+let vapidFileMtimeMs = 0;
+
+function readVapidFileSafe(): VapidKeysFile | null {
+  if (!fs.existsSync(VAPID_FILE)) return null;
+  try {
+    const stat = fs.statSync(VAPID_FILE);
+    const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf-8')) as VapidKeysFile;
+    if (parsed.publicKey && parsed.privateKey) {
+      vapidFileMtimeMs = stat.mtimeMs;
+      return parsed;
+    }
+  } catch {
+    // ignore read/parse error
+  }
+  return null;
+}
 
 function loadOrCreateVapidKeys(): VapidKeysFile {
-  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+  const envPublic = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
+  if (envPublic && envPrivate) {
     return {
-      publicKey: process.env.VAPID_PUBLIC_KEY,
-      privateKey: process.env.VAPID_PRIVATE_KEY,
+      publicKey: envPublic,
+      privateKey: envPrivate,
     };
   }
 
@@ -55,15 +79,9 @@ function loadOrCreateVapidKeys(): VapidKeysFile {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 
-  if (fs.existsSync(VAPID_FILE)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf-8')) as VapidKeysFile;
-      if (parsed.publicKey && parsed.privateKey) {
-        return parsed;
-      }
-    } catch {
-      // regenerate below
-    }
+  const existing = readVapidFileSafe();
+  if (existing) {
+    return existing;
   }
 
   const generated = webpush.generateVAPIDKeys();
@@ -71,46 +89,64 @@ function loadOrCreateVapidKeys(): VapidKeysFile {
     publicKey: generated.publicKey,
     privateKey: generated.privateKey,
   };
-  fs.writeFileSync(VAPID_FILE, JSON.stringify(keys, null, 2), 'utf-8');
-  return keys;
+  try {
+    fs.writeFileSync(VAPID_FILE, JSON.stringify(keys, null, 2), {
+      encoding: 'utf-8',
+      flag: 'wx',
+    });
+    vapidFileMtimeMs = fs.statSync(VAPID_FILE).mtimeMs;
+    return keys;
+  } catch (err: any) {
+    if (err?.code === 'EEXIST') {
+      const concurrentKeys = readVapidFileSafe();
+      if (concurrentKeys) return concurrentKeys;
+    }
+    throw err;
+  }
 }
 
-const vapidKeys = loadOrCreateVapidKeys();
-webpush.setVapidDetails(
-  process.env.VAPID_SUBJECT || 'mailto:admin.speakright@gmail.com',
-  vapidKeys.publicKey,
-  vapidKeys.privateKey
-);
+let currentVapidKeys = loadOrCreateVapidKeys();
+webpush.setVapidDetails(VAPID_SUBJECT, currentVapidKeys.publicKey, currentVapidKeys.privateKey);
+
+function ensureFreshVapidKeys(): VapidKeysFile {
+  if (hasEnvVapidKeys) return currentVapidKeys;
+  try {
+    if (fs.existsSync(VAPID_FILE)) {
+      const stat = fs.statSync(VAPID_FILE);
+      if (stat.mtimeMs !== vapidFileMtimeMs) {
+        const refreshed = readVapidFileSafe();
+        if (
+          refreshed &&
+          (refreshed.publicKey !== currentVapidKeys.publicKey ||
+            refreshed.privateKey !== currentVapidKeys.privateKey)
+        ) {
+          currentVapidKeys = refreshed;
+          webpush.setVapidDetails(
+            VAPID_SUBJECT,
+            currentVapidKeys.publicKey,
+            currentVapidKeys.privateKey
+          );
+        }
+      }
+    }
+  } catch {
+    // ignore stat/read errors
+  }
+  return currentVapidKeys;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function getVietnamDateAndHour(): {
-  dateKey: string;
-  hour: number;
-  minute: number;
-} {
-  const now = new Date();
-  // Tính theo múi giờ Việt Nam (UTC+7)
-  const vnTime = new Date(now.getTime() + (7 * 60 + now.getTimezoneOffset()) * 60000);
-  const yyyy = vnTime.getFullYear();
-  const mm = String(vnTime.getMonth() + 1).padStart(2, '0');
-  const dd = String(vnTime.getDate()).padStart(2, '0');
-  return {
-    dateKey: `${yyyy}-${mm}-${dd}`,
-    hour: vnTime.getHours(),
-    minute: vnTime.getMinutes(),
-  };
 }
 
 class StaggeredPushService {
   private pendingQueue: QueuedPushTask[] = [];
   private isProcessing = false;
   private schedulerTimer: NodeJS.Timeout | null = null;
+  private activeCampaigns = new Map<string, PushCampaignRecord>();
 
   public getVapidPublicKey(): string {
-    return vapidKeys.publicKey;
+    return ensureFreshVapidKeys().publicKey;
   }
 
   public getQueueStatus() {
@@ -130,10 +166,6 @@ class StaggeredPushService {
     };
   }
 
-  /**
-   * Tính khoảng cách thời gian (ms) chia đều giữa các request
-   * để đảm bảo KHÔNG gửi dồn cùng một lúc mà rải đều theo từng nhịp.
-   */
   public computeStaggerIntervalMs(totalRecipients: number): number {
     if (totalRecipients <= 1) return 0;
     const cfg = store.getPushConfig();
@@ -142,16 +174,10 @@ class StaggeredPushService {
     return Math.max(cfg.minIntervalMs, Math.min(cfg.maxIntervalMs, rawInterval));
   }
 
-  /**
-   * KHUNG 1 — 07:00 SÁNG (1 LẦN/NGÀY):
-   * "🔥 TOP 1 đã lộ diện – Bài thi mới đã mở!"
-   * "🏆 Chúc mừng [Tên] đã xuất sắc dẫn đầu bảng xếp hạng hiện tại! Bài thi mới đã mở, nhanh tay vào chiến thôi, chậm một giây là đối thủ vượt mặt mất rồi! 😆⚡"
-   */
-  public enqueueNewDayUnlocked(challenge: DailyChallengeItem): PushCampaignRecord {
+  public async enqueueNewDayUnlocked(challenge: DailyChallengeItem): Promise<PushCampaignRecord> {
     const { dateKey } = getVietnamDateAndHour();
-    // Chỉ gửi Web Push tới các thiết bị PWA đã đăng nhập tài khoản (không gửi cho khách vãng lai)
-    const pwaSubs = store.getPwaSubscriptions(true).filter((s) => Boolean(s.userId));
-    const leaderboard = store.getLeaderboard();
+    const pwaSubs = (await store.getPwaSubscriptions(true)).filter((s) => Boolean(s.userId));
+    const leaderboard = await store.getLeaderboard();
     const top1 = leaderboard.find((u) => u.totalScore > 0) || leaderboard[0] || null;
 
     const title = `🔥 TOP 1 đã lộ diện – Bài thi mới đã mở!`;
@@ -163,7 +189,6 @@ class StaggeredPushService {
     const campaignId = `camp-morning-${Date.now()}`;
     const notificationId = `notif-morning-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 
-    // Luôn lưu thông báo vào quả chuông 🔔 trên web cho người dùng đã đăng nhập
     store.addInAppNotification({
       id: notificationId,
       campaignId,
@@ -187,7 +212,7 @@ class StaggeredPushService {
     }));
 
     const cfg = store.getPushConfig();
-    store.updatePushConfig({
+    await store.updatePushConfig({
       lastMorningNotifiedDate: dateKey,
       notifiedUnlockedDays: cfg.notifiedUnlockedDays.includes(challenge.dayNumber)
         ? cfg.notifiedUnlockedDays
@@ -203,19 +228,14 @@ class StaggeredPushService {
     );
   }
 
-  /**
-   * KHUNG 2 — 19:00 TỐI (1 LẦN/NGÀY): Bản tin Khen ngợi
-   * Tuyên dương các thành viên đã hoàn thành bài thi hôm nay & khen ngợi Top dẫn đầu BXH.
-   */
-  public enqueueNewTop1(
+  public async enqueueNewTop1(
     currentTop1?: { id: string; fullName: string; employeeId: string; totalScore: number } | null,
     runnerUp?: { id: string; fullName: string; employeeId: string; totalScore: number } | null
-  ): PushCampaignRecord {
+  ): Promise<PushCampaignRecord> {
     const { dateKey } = getVietnamDateAndHour();
-    // Chỉ gửi Web Push tới thiết bị PWA gắn với tài khoản thật
-    const pwaSubs = store.getPwaSubscriptions(true).filter((s) => Boolean(s.userId));
+    const pwaSubs = (await store.getPwaSubscriptions(true)).filter((s) => Boolean(s.userId));
     const latestDay = store.getLatestUnlockedChallenge();
-    const completedList = store.getCompletedAccountsForCurrentDay();
+    const completedList = await store.getCompletedAccountsForCurrentDay();
     const completedUserIds = new Set(completedList.map((c) => c.user.id));
 
     const title = `🌟 Bản tin Khen ngợi 19:00 – Tinh thần học tập xuất sắc!`;
@@ -254,7 +274,6 @@ class StaggeredPushService {
       targetUrl: string;
     }[] = [];
 
-    // Gửi lời khen ngợi cá nhân hóa cho từng thành viên đã hoàn thành bài thi hôm nay
     for (const item of completedList) {
       const personalTitle = `🌟 Khen ngợi ${item.user.fullName} đã hoàn thành xuất sắc ${item.targetDay.title}!`;
       const personalBody = `👏 Chúc mừng ${item.user.fullName} (GEN ${item.user.employeeId}) đã chinh phục ${item.targetDay.title} (đạt ${item.attemptScore} điểm)! Tổng điểm tích lũy của bạn là ${item.user.totalScore} điểm. Hãy tiếp tục giữ vững phong độ tuyệt vời này nhé! 🏆🔥`;
@@ -286,7 +305,6 @@ class StaggeredPushService {
       }
     }
 
-    // Các thiết bị PWA khác nhận bản tin Khen ngợi chung
     for (const sub of pwaSubs) {
       if (!sub.userId) continue;
       if (completedUserIds.has(sub.userId)) continue;
@@ -304,7 +322,7 @@ class StaggeredPushService {
 
     store.addBatchInAppNotifications(inAppList);
 
-    store.updatePushConfig({
+    await store.updatePushConfig({
       lastEveningTop1NotifiedDate: dateKey,
       lastTop1UserId: currentTop1?.id || null,
     });
@@ -318,13 +336,9 @@ class StaggeredPushService {
     );
   }
 
-  /**
-   * KHUNG 3 — 21:00 TỐI (1 LẦN/NGÀY): Cảnh báo với ai chưa làm bài
-   * Gửi thông báo cá nhân hóa vào quả chuông 🔔 + Web Push tới các tài khoản USER chưa hoàn thành bài thi hôm nay.
-   */
-  public enqueueUnstudiedAccountsReminder(): PushCampaignRecord {
+  public async enqueueUnstudiedAccountsReminder(): Promise<PushCampaignRecord> {
     const { dateKey } = getVietnamDateAndHour();
-    const unstudiedList = store.getUnstudiedAccountsWithPwa();
+    const unstudiedList = await store.getUnstudiedAccountsWithPwa();
     const latestDay = store.getLatestUnlockedChallenge();
 
     const summaryTitle = `⚠️ Cảnh báo 21:00: ${unstudiedList.length} thành viên chưa làm ${latestDay.title}`;
@@ -347,7 +361,6 @@ class StaggeredPushService {
 
     for (const item of unstudiedList) {
       const personalTitle = `⚠️ Cảnh báo 21:00: ${item.user.fullName} ơi, bạn chưa làm bài thi hôm nay!`;
-
       const personalBody = item.neverStudiedAnyDay
         ? `⏰ Đã 21:00 rồi! Tài khoản ${item.user.fullName} (GEN ${item.user.employeeId}) vẫn chưa làm bài thi nào. ${item.targetDay.title} sẽ đóng lúc 00:00 đêm nay, nhanh tay vào làm ngay kẻo lỡ chuỗi điểm nhé! 🔥⚡`
         : `⏰ Đã 21:00 rồi! Chào ${item.user.fullName} (GEN ${item.user.employeeId}), bạn vẫn chưa hoàn thành ${item.targetDay.title}. Bài thi sẽ đóng lúc 00:00 đêm nay, nhanh tay vào chiến ngay kẻo đối thủ bỏ xa nhé! 🔥⚡`;
@@ -383,7 +396,7 @@ class StaggeredPushService {
       store.addBatchInAppNotifications(inAppList);
     }
 
-    store.updatePushConfig({
+    await store.updatePushConfig({
       lastNightUnstudiedNotifiedDate: dateKey,
     });
 
@@ -396,26 +409,22 @@ class StaggeredPushService {
     );
   }
 
-  /**
-   * SOẠN & GỬI THÔNG BÁO CÁ NHÂN HÓA (PUSH & IN-APP)
-   * Đồng thời tạo In-App Notification VÀ dispatch Web Push tới tất cả thiết bị PWA của người nhận.
-   */
-  public enqueuePersonalizedNotification(payload: {
+  public async enqueuePersonalizedNotification(payload: {
     targetType: 'all' | 'user';
     targetValue?: string;
     notifType?: PushNotificationType;
     title: string;
     body: string;
     targetUrl?: string;
-  }): {
+  }): Promise<{
     success: boolean;
     message: string;
     sentCount: number;
     pwaDevicesCount: number;
     campaign?: PushCampaignRecord;
-  } {
-    let targets: any[] = [];
-    const allUsers = store.getUsers();
+  }> {
+    let targets: Array<{ id: string; employeeId: string; fullName: string; totalScore: number }> = [];
+    const allUsers = await store.getAllUsersLite();
     const resolvedType: PushNotificationType = ALLOWED_NOTIFICATION_TYPES.has(payload.notifType || '')
       ? (payload.notifType as PushNotificationType)
       : 'NEW_TOP_1';
@@ -456,7 +465,17 @@ class StaggeredPushService {
 
     const campaignId = `camp-custom-${Date.now()}`;
     const targetUrl = payload.targetUrl || '/#challenges';
-    const allPwaSubs = store.getPwaSubscriptions(true).filter((s) => Boolean(s.userId));
+    const allPwaSubs = (await store.getPwaSubscriptions(true)).filter((s) => Boolean(s.userId));
+    const subsByUser = new Map<string, PwaPushSubscriptionRecord[]>();
+    for (const s of allPwaSubs) {
+      if (!s.userId) continue;
+      let arr = subsByUser.get(s.userId);
+      if (!arr) {
+        arr = [];
+        subsByUser.set(s.userId, arr);
+      }
+      arr.push(s);
+    }
 
     const tasks: {
       notificationId?: string;
@@ -494,11 +513,7 @@ class StaggeredPushService {
         deliveredAt: new Date().toISOString(),
       });
 
-      // Tìm thiết bị PWA của user này
-      const userSubs = allPwaSubs.filter(
-        (s) => s.userId === user.id || (s.employeeId && s.employeeId === user.employeeId)
-      );
-
+      const userSubs = subsByUser.get(user.id) || [];
       for (const sub of userSubs) {
         tasks.push({
           notificationId: personalNotifId,
@@ -513,19 +528,17 @@ class StaggeredPushService {
       }
     });
 
-    // Thêm đồng loạt In-App Notification (ghi file 1 lần duy nhất)
     store.addBatchInAppNotifications(inAppList);
 
-    // Kích hoạt hàng đợi Web Push nếu có thiết bị PWA
     let campaign: PushCampaignRecord;
     if (tasks.length > 0) {
-      campaign = this.createAndDispatchStaggeredCampaign(
+      campaign = await this.createAndDispatchStaggeredCampaign(
         resolvedType,
         payload.title,
         payload.body,
         targetUrl,
         tasks,
-        true // Gửi thủ công từ Admin CMS -> Dispatch tốc độ cao (150ms/request)
+        true
       );
     } else {
       campaign = {
@@ -545,7 +558,7 @@ class StaggeredPushService {
         completedAt: new Date().toISOString(),
         recentLogs: [],
       };
-      store.addPushCampaign(campaign);
+      await store.addPushCampaign(campaign);
     }
 
     console.log(
@@ -561,7 +574,7 @@ class StaggeredPushService {
     };
   }
 
-  private createAndDispatchStaggeredCampaign(
+  private async createAndDispatchStaggeredCampaign(
     type: PushNotificationType,
     title: string,
     body: string,
@@ -577,10 +590,12 @@ class StaggeredPushService {
       targetUrl: string;
     }[],
     isManualAdmin = false
-  ): PushCampaignRecord {
+  ): Promise<PushCampaignRecord> {
     const totalTargets = rawTasks.length;
     const staggerIntervalMs = isManualAdmin
-      ? (totalTargets <= 1 ? 0 : 150)
+      ? totalTargets <= 1
+        ? 0
+        : 150
       : this.computeStaggerIntervalMs(totalTargets);
     const totalSpreadMs = Math.max(0, (totalTargets - 1) * staggerIntervalMs);
 
@@ -602,10 +617,11 @@ class StaggeredPushService {
       recentLogs: [],
     };
 
-    store.addPushCampaign(campaign);
+    this.activeCampaigns.set(campaign.id, campaign);
+    await store.addPushCampaign(campaign);
 
     console.log(
-      `[PUSH QUEUE] 🚀 Khởi tạo chiến dịch [${type}] "${title}" cho ${totalTargets} thiết bị | Chia đều: ${staggerIntervalMs}ms/request (Tổng thời gian: ${(totalSpreadMs / 1000).toFixed(1)}s)`
+      `[PUSH QUEUE] 🚀 Khởi tạo chiến dịch [${type}] "${title}" cho ${totalTargets} thiết bị | Chia đều: ${staggerIntervalMs}ms/request`
     );
 
     if (totalTargets === 0) {
@@ -630,25 +646,23 @@ class StaggeredPushService {
       });
     });
 
-    // Bắt đầu chạy Worker gửi tuần tự từng request cách đều nhau
     void this.processQueueLoop();
-
     return campaign;
   }
 
   private async processQueueLoop(): Promise<void> {
     if (this.isProcessing) return;
     this.isProcessing = true;
+    ensureFreshVapidKeys();
 
     try {
       while (this.pendingQueue.length > 0) {
         const task = this.pendingQueue.shift()!;
-        const campaigns = store.getPushCampaigns();
-        const campaign = campaigns.find((c) => c.id === task.campaignId);
+        const campaign = this.activeCampaigns.get(task.campaignId);
 
         if (campaign && campaign.status === 'QUEUED') {
           campaign.status = 'SENDING';
-          store.save();
+          await store.updatePushCampaignProgress(campaign);
         }
 
         let deliveryStatus: 'SENT' | 'DELIVERED_LOCAL' | 'FAILED' = 'DELIVERED_LOCAL';
@@ -666,7 +680,6 @@ class StaggeredPushService {
           timestamp: Date.now(),
         });
 
-        // Chỉ gửi Web Push nếu subscription gắn với tài khoản userId hợp lệ (không gửi cho khách vãng lai)
         if (
           task.subscription.userId &&
           !task.subscription.isSimulated &&
@@ -684,7 +697,7 @@ class StaggeredPushService {
                 },
               },
               pushPayload,
-              { TTL: 86400 }
+              { TTL: 86400, urgency: 'high' }
             );
             deliveryStatus = 'SENT';
             if (task.notificationId) {
@@ -695,33 +708,29 @@ class StaggeredPushService {
               );
             }
           } catch (err: any) {
+            const statusCode = Number(err?.statusCode || 0);
             console.error(
-              `[PUSH ERROR] Lỗi gửi tới ${task.recipientName} (${task.subscription.endpoint.slice(0, 45)}...):`,
+              `[PUSH ERROR] Lỗi gửi tới ${task.recipientName} (status=${statusCode || 'N/A'}):`,
               err?.message || err
             );
-            if (err?.statusCode === 404 || err?.statusCode === 410) {
-              store.removePwaSubscription(task.subscription.endpoint);
+            if (
+              statusCode === 401 ||
+              statusCode === 403 ||
+              statusCode === 404 ||
+              statusCode === 410
+            ) {
+              await store.removePwaSubscription(task.subscription.endpoint);
             }
             deliveryStatus = 'FAILED';
           }
         }
 
-        console.log(
-          `[PUSH DISPATCH] 📨 [${task.orderIndex}/${task.totalInCampaign}] ${task.recipientName} (GEN ${task.employeeId}) -> Trạng thái: ${deliveryStatus} | Đợi tiếp: ${task.delayAfterMs}ms`
-        );
-
-        // Ghi chú: Tất cả chiến dịch (NEW_DAY_UNLOCKED, NEW_TOP_1, UNSTUDIED_REMINDER, PERSONALIZED)
-        // đều đã lưu thông báo vào quả chuông 🔔 (In-App Notification) ngay khi khởi tạo chiến dịch.
-
         task.subscription.lastNotifiedAt = new Date().toISOString();
 
         if (campaign) {
           campaign.sentCount += 1;
-          if (deliveryStatus === 'FAILED') {
-            campaign.failedCount += 1;
-          } else {
-            campaign.successCount += 1;
-          }
+          if (deliveryStatus === 'FAILED') campaign.failedCount += 1;
+          else campaign.successCount += 1;
 
           campaign.recentLogs.unshift({
             recipientName: task.recipientName,
@@ -739,13 +748,12 @@ class StaggeredPushService {
             campaign.status = 'COMPLETED';
             campaign.completedAt = new Date().toISOString();
             console.log(
-              `[PUSH COMPLETED] ✅ Hoàn tất chiến dịch ${campaign.id}: Tổng ${campaign.totalTargets}, Thành công: ${campaign.successCount}, Lỗi: ${campaign.failedCount}`
+              `[PUSH COMPLETED] ✅ Hoàn tất chiến dịch ${campaign.id}: ${campaign.successCount}/${campaign.totalTargets}`
             );
           }
-          store.save();
+          await store.updatePushCampaignProgress(campaign);
         }
 
-        // CHIA ĐỀU REQUEST: Nghỉ đúng khoảng thời gian staggerIntervalMs trước khi bắn request tiếp theo
         if (this.pendingQueue.length > 0 && task.delayAfterMs > 0) {
           await sleep(task.delayAfterMs);
         }
@@ -755,32 +763,26 @@ class StaggeredPushService {
     }
   }
 
-  /**
-   * Bộ lập lịch tự động chống tràn lan thông báo (Chỉ thông báo đúng 3 mốc cố định trong ngày theo giờ VN):
-   * 1. 07:00 sáng (1 lần/ngày): "🔥 TOP 1 đã lộ diện – Bài thi mới đã mở!"
-   * 2. 19:00 tối (1 lần/ngày): Bản tin Khen ngợi tinh thần học tập & Vinh danh Top dẫn đầu.
-   * 3. 21:00 tối (1 lần/ngày): Cảnh báo nhắc riêng những tài khoản USER chưa hoàn thành bài thi hôm nay.
-   */
   public startAutoScheduler() {
     if (this.schedulerTimer) return;
 
-    this.schedulerTimer = setInterval(() => {
+    this.schedulerTimer = setInterval(async () => {
       try {
         if (this.isProcessing) return;
+
+        // Distributed Redis leader lock so standby replicas auto-promote if api-1 crashes
+        const isLeader = await redisService.tryAcquireOrRenewLeaderLock('sr:cron:push-leader', 45);
+        if (!isLeader) return;
 
         const cfg = store.getPushConfig();
         if (!cfg.autoRemindUnstudied) return;
 
-        // Chỉ gửi thông báo tự động khi Admin đã mở ít nhất 1 ngày thử thách
         const latestDay = store.getLatestUnlockedChallenge();
         if (!latestDay || !store.isDayUnlocked(latestDay)) {
           return;
         }
 
         const { dateKey, hour, minute } = getVietnamDateAndHour();
-
-        // TẦNG CACHE 2: Nếu cả 3 khung thông báo trong ngày (07:00, 19:00, 21:00) đã hoàn thành hôm nay,
-        // không cần tính toán hay quét gì thêm trong các chu kỳ 20 giây tiếp theo của ngày hôm nay!
         const alreadyDoneMorning = cfg.lastMorningNotifiedDate === dateKey;
         const alreadyDoneEvening = cfg.lastEveningTop1NotifiedDate === dateKey;
         const alreadyDoneNight = cfg.lastNightUnstudiedNotifiedDate === dateKey;
@@ -790,48 +792,44 @@ class StaggeredPushService {
         }
 
         const currentMinutes = hour * 60 + minute;
+        const morningTargetMinutes = (cfg.morningHour ?? 7) * 60 + (cfg.morningMinute ?? 0);
+        const top1TargetMinutes = (cfg.eveningTop1Hour ?? 19) * 60 + (cfg.eveningTop1Minute ?? 0);
+        const nightTargetMinutes =
+          (cfg.nightUnstudiedHour ?? 21) * 60 + (cfg.nightUnstudiedMinute ?? 0);
 
-        const morningHour = cfg.morningHour ?? 7; // Mặc định 07:00 sáng: TOP 1 lộ diện & Bài thi mới mở
-        const morningMinute = cfg.morningMinute ?? 0;
-        const morningTargetMinutes = morningHour * 60 + morningMinute;
-
-        const top1Hour = cfg.eveningTop1Hour ?? 19; // Mặc định 19:00 tối: Bản tin Khen ngợi
-        const top1Minute = cfg.eveningTop1Minute ?? 0;
-        const top1TargetMinutes = top1Hour * 60 + top1Minute;
-
-        const nightUnstudiedHour = cfg.nightUnstudiedHour ?? 21; // Mặc định 21:00 tối: Cảnh báo chưa làm bài
-        const nightUnstudiedMinute = cfg.nightUnstudiedMinute ?? 0;
-        const nightTargetMinutes = nightUnstudiedHour * 60 + nightUnstudiedMinute;
-
-        // 1. Khung 07:00 sáng (1 lần/ngày): TOP 1 đã lộ diện – Bài thi mới đã mở!
-        if (currentMinutes >= morningTargetMinutes && cfg.lastMorningNotifiedDate !== dateKey) {
-          store.updatePushConfig({ lastMorningNotifiedDate: dateKey });
-          this.enqueueNewDayUnlocked(latestDay);
+        if (currentMinutes >= morningTargetMinutes && !alreadyDoneMorning) {
+          await store.updatePushConfig({ lastMorningNotifiedDate: dateKey });
+          await this.enqueueNewDayUnlocked(latestDay);
           return;
         }
 
-        // 2. Khung 19:00 tối (1 lần/ngày): Khen ngợi
-        if (currentMinutes >= top1TargetMinutes && cfg.lastEveningTop1NotifiedDate !== dateKey) {
-          store.updatePushConfig({ lastEveningTop1NotifiedDate: dateKey });
-          const leaderboard = store.getLeaderboard();
+        if (currentMinutes >= top1TargetMinutes && !alreadyDoneEvening) {
+          await store.updatePushConfig({ lastEveningTop1NotifiedDate: dateKey });
+          const leaderboard = await store.getLeaderboard();
           const currentTop1 = leaderboard.find((u) => u.totalScore > 0) || leaderboard[0] || null;
           const runnerUp = leaderboard[1] || null;
-          this.enqueueNewTop1(currentTop1, runnerUp);
+          await this.enqueueNewTop1(currentTop1, runnerUp);
           return;
         }
 
-        // 3. Khung 21:00 tối (1 lần/ngày): Cảnh báo với những ai là USER mà chưa làm bài
-        if (currentMinutes >= nightTargetMinutes && cfg.lastNightUnstudiedNotifiedDate !== dateKey) {
-          store.updatePushConfig({ lastNightUnstudiedNotifiedDate: dateKey });
-          const unstudied = store.getUnstudiedAccountsWithPwa();
+        if (currentMinutes >= nightTargetMinutes && !alreadyDoneNight) {
+          await store.updatePushConfig({ lastNightUnstudiedNotifiedDate: dateKey });
+          const unstudied = await store.getUnstudiedAccountsWithPwa();
           if (unstudied.length > 0) {
-            this.enqueueUnstudiedAccountsReminder();
+            await this.enqueueUnstudiedAccountsReminder();
           }
         }
       } catch (e) {
         console.error('Push scheduler error:', e);
       }
-    }, 20000);
+    }, 20_000);
+  }
+
+  public stopAutoScheduler() {
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
   }
 }
 

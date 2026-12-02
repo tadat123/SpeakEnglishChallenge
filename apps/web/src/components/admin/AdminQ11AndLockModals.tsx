@@ -1,12 +1,10 @@
-import React from 'react';
-import { Save, ShieldAlert, Volume2, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { Loader2, Music, Save, ShieldAlert, Trash2, Upload, Volume2, X } from 'lucide-react';
 import { playPronunciation } from '../../utils/audio';
-import { Lang } from '../../utils/i18n';
-import {
-  AutoPronunciationGraphic,
-  WorkplaceWordItem,
-  analyzeWordPronunciation,
-} from '../PronunciationChallengeQ11';
+import { resolveMediaUrl, uploadMediaFile } from '../../utils/apiClient';
+import type { Lang, WorkplaceWordItem } from '@speak-right/shared';
+import { AutoPronunciationGraphic } from '../q11/AutoPronunciationGraphic';
+import { analyzeWordPronunciation } from '../q11/q11Analyzer';
 import { ADMIN_I18N } from './adminTypes';
 
 interface AdminLockConfirmModalProps {
@@ -107,6 +105,8 @@ interface AdminQ11ModalProps {
   setEditingQ11Words: React.Dispatch<React.SetStateAction<WorkplaceWordItem[]>>;
   cloneQ11ToAllDays: boolean;
   setCloneQ11ToAllDays: (v: boolean) => void;
+  token?: string;
+  showMessage?: (msg: string, isErr?: boolean) => void;
   onClose: () => void;
   onSubmit: (e: React.FormEvent) => void;
   darkMode: boolean;
@@ -127,6 +127,8 @@ export const AdminQ11Modal: React.FC<AdminQ11ModalProps> = ({
   setEditingQ11Words,
   cloneQ11ToAllDays,
   setCloneQ11ToAllDays,
+  token,
+  showMessage,
   onClose,
   onSubmit,
   darkMode,
@@ -136,9 +138,34 @@ export const AdminQ11Modal: React.FC<AdminQ11ModalProps> = ({
   textPrimary,
   textSecondary,
 }) => {
+  const [uploadingWordIdx, setUploadingWordIdx] = useState<number | null>(null);
+
   if (!show) return null;
 
   const daysCount = totalDays || challengesLength;
+
+  const handleUploadWordAudio = async (idx: number, file: File) => {
+    if (!token) {
+      showMessage?.('Thiếu phiên đăng nhập Admin để tải file audio.', true);
+      return;
+    }
+    setUploadingWordIdx(idx);
+    try {
+      const uploaded = await uploadMediaFile(file, file.name, token);
+      setEditingQ11Words((prev) => {
+        const next = [...prev];
+        if (next[idx]) {
+          next[idx] = { ...next[idx], audioUrl: uploaded.url };
+        }
+        return next;
+      });
+      showMessage?.(`Đã tải lên file audio mẫu cho Từ #${idx + 1}!`);
+    } catch (err: any) {
+      showMessage?.(err?.message || 'Tải file audio thất bại', true);
+    } finally {
+      setUploadingWordIdx(null);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
@@ -211,6 +238,7 @@ export const AdminQ11Modal: React.FC<AdminQ11ModalProps> = ({
                       meaningVi: cols[2] || next[idx].meaningVi,
                       tip: cols[3] ?? next[idx].tip ?? '',
                       tipVi: cols[3] ?? next[idx].tipVi ?? '',
+                      audioUrl: cols[4] ?? next[idx].audioUrl ?? '',
                       syllables: '',
                       imageUrl: '',
                     };
@@ -248,11 +276,11 @@ export const AdminQ11Modal: React.FC<AdminQ11ModalProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => playPronunciation(item.spokenText || item.word)}
+                      onClick={() => playPronunciation(item.spokenText || item.word, item.audioUrl)}
                       className="px-2.5 py-1 rounded-lg bg-blue-100 text-blue-700 dark:bg-slate-700 dark:text-blue-300 text-xs font-bold flex items-center gap-1"
-                      title="Nghe phát âm thử"
+                      title={item.audioUrl ? 'Nghe file audio mẫu đã tải lên' : 'Nghe phát âm thử'}
                     >
-                      <Volume2 className="w-3.5 h-3.5" /> Nghe thử
+                      <Volume2 className="w-3.5 h-3.5" /> {item.audioUrl ? 'Nghe MP3 mẫu' : 'Nghe thử'}
                     </button>
                   </div>
 
@@ -348,6 +376,70 @@ export const AdminQ11Modal: React.FC<AdminQ11ModalProps> = ({
                           />
                         </div>
                       </div>
+
+                      {/* File âm thanh mẫu (Tùy chọn: Upload MP3/WAV/M4A hoặc dán URL) */}
+                      <div className="space-y-1.5">
+                        <label className={`block text-[11px] font-bold ${textSecondary}`}>
+                          5. File phát âm mẫu (Tùy chọn — nếu trống sẽ tự đọc bằng giọng Anh-Mỹ)
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={item.audioUrl || ''}
+                            onChange={(e) => {
+                              const next = [...editingQ11Words];
+                              next[idx] = { ...next[idx], audioUrl: e.target.value.trim() };
+                              setEditingQ11Words(next);
+                            }}
+                            placeholder="/api/uploads/... hoặc dán link .mp3"
+                            className={`flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border text-[11px] font-mono ${inputBg}`}
+                          />
+                          <label className="px-2.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0 transition">
+                            {uploadingWordIdx === idx ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Upload className="w-3.5 h-3.5" />
+                            )}
+                            <span>{uploadingWordIdx === idx ? 'Đang tải...' : 'Tải MP3'}</span>
+                            <input
+                              type="file"
+                              accept="audio/*,.mp3,.wav,.ogg,.m4a"
+                              className="hidden"
+                              disabled={uploadingWordIdx === idx}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleUploadWordAudio(idx, file);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          {item.audioUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = [...editingQ11Words];
+                                next[idx] = { ...next[idx], audioUrl: '' };
+                                setEditingQ11Words(next);
+                              }}
+                              className="p-1.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                              title="Xóa file audio mẫu"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        {item.audioUrl && (
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <Music className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                            <audio
+                              controls
+                              preload="none"
+                              src={resolveMediaUrl(item.audioUrl)}
+                              className="w-full h-8"
+                            />
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {/* Cột phải (5/12): Hình vẽ tự động gen trực tiếp từ 4 trường trên */}
@@ -359,7 +451,7 @@ export const AdminQ11Modal: React.FC<AdminQ11ModalProps> = ({
                       <AutoPronunciationGraphic
                         item={previewItem}
                         darkMode={darkMode}
-                        onListen={() => playPronunciation(item.spokenText || item.word)}
+                        onListen={() => playPronunciation(item.spokenText || item.word, item.audioUrl)}
                       />
                     </div>
                   </div>

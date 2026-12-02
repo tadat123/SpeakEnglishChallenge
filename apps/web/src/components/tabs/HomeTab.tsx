@@ -15,7 +15,7 @@ import {
   Trophy,
   Users,
 } from 'lucide-react';
-import { resolveMediaUrl } from '../../utils/clientApiFallback';
+import { resolveMediaUrl } from '../../utils/apiClient';
 import { EventPopupItem } from '../SpeakRightEventsPopup';
 import {
   EventState,

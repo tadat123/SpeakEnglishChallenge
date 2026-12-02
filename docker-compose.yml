@@ -7,16 +7,20 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./apps/web/dist:/usr/share/nginx/html:ro
+      - apidata:/var/lib/speakright-data:ro
     depends_on:
-      - api-1
-      - api-2
-      - api-3
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+      api-3:
+        condition: service_healthy
     restart: unless-stopped
 
   api-1: &api-service
     build:
-      context: ./apps/api
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: apps/api/Dockerfile
     volumes:
       - apidata:/app/data
     environment:
@@ -24,20 +28,38 @@ services:
       - NODE_OPTIONS=--max-old-space-size=1024
       - PORT=4000
       - INSTANCE_ID=api-1
-      - IS_CRON_LEADER=true
-      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/speakright
-      - DIRECT_URL=postgresql://postgres:postgres@postgres:5432/speakright
+      - UPLOADS_DIR=/app/data/uploads
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@pgbouncer:5432/${POSTGRES_DB:-speakright}?pgbouncer=true&connection_limit=20
+      - DIRECT_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-speakright}
       - REDIS_URL=redis://redis:6379
       - JWT_SECRET=${JWT_SECRET:-speak-right-2026-super-secret-jwt-key}
+      - ADMIN_DEFAULT_PASSWORD=${ADMIN_DEFAULT_PASSWORD:-}
+      - LOADTEST_SECRET=${LOADTEST_SECRET:-}
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin.speakright@gmail.com}
       - FRONTEND_URL=${FRONTEND_URL:-https://speak-english-challenge.vercel.app}
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-465}
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASS=${SMTP_PASS:-}
       - SMTP_FROM=${SMTP_FROM:-Speak Right Challenge 2026 <no-reply@speakright2026.com>}
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin.speakright@gmail.com}
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: unless-stopped
 
   api-2:
@@ -47,17 +69,25 @@ services:
       - NODE_OPTIONS=--max-old-space-size=1024
       - PORT=4000
       - INSTANCE_ID=api-2
-      - IS_CRON_LEADER=false
-      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/speakright
-      - DIRECT_URL=postgresql://postgres:postgres@postgres:5432/speakright
+      - UPLOADS_DIR=/app/data/uploads
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@pgbouncer:5432/${POSTGRES_DB:-speakright}?pgbouncer=true&connection_limit=20
+      - DIRECT_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-speakright}
       - REDIS_URL=redis://redis:6379
       - JWT_SECRET=${JWT_SECRET:-speak-right-2026-super-secret-jwt-key}
+      - ADMIN_DEFAULT_PASSWORD=${ADMIN_DEFAULT_PASSWORD:-}
+      - LOADTEST_SECRET=${LOADTEST_SECRET:-}
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin.speakright@gmail.com}
       - FRONTEND_URL=${FRONTEND_URL:-https://speak-english-challenge.vercel.app}
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-465}
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASS=${SMTP_PASS:-}
       - SMTP_FROM=${SMTP_FROM:-Speak Right Challenge 2026 <no-reply@speakright2026.com>}
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin.speakright@gmail.com}
 
   api-3:
     <<: *api-service
@@ -66,27 +96,35 @@ services:
       - NODE_OPTIONS=--max-old-space-size=1024
       - PORT=4000
       - INSTANCE_ID=api-3
-      - IS_CRON_LEADER=false
-      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/speakright
-      - DIRECT_URL=postgresql://postgres:postgres@postgres:5432/speakright
+      - UPLOADS_DIR=/app/data/uploads
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@pgbouncer:5432/${POSTGRES_DB:-speakright}?pgbouncer=true&connection_limit=20
+      - DIRECT_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-speakright}
       - REDIS_URL=redis://redis:6379
       - JWT_SECRET=${JWT_SECRET:-speak-right-2026-super-secret-jwt-key}
+      - ADMIN_DEFAULT_PASSWORD=${ADMIN_DEFAULT_PASSWORD:-}
+      - LOADTEST_SECRET=${LOADTEST_SECRET:-}
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin.speakright@gmail.com}
       - FRONTEND_URL=${FRONTEND_URL:-https://speak-english-challenge.vercel.app}
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-465}
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASS=${SMTP_PASS:-}
       - SMTP_FROM=${SMTP_FROM:-Speak Right Challenge 2026 <no-reply@speakright2026.com>}
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin.speakright@gmail.com}
 
   postgres:
     image: postgres:16-alpine
     container_name: speakright-postgres
     environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
-      - POSTGRES_DB=speakright
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-speakright}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./apps/api/prisma/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -97,23 +135,28 @@ services:
       -c effective_cache_size=2GB
       -c work_mem=16MB
       -c maintenance_work_mem=128MB
-      -c synchronous_commit=off
       -c wal_buffers=16MB
       -c checkpoint_completion_target=0.9
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-speakright}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   pgbouncer:
     image: edoburu/pgbouncer:latest
     container_name: speakright-pgbouncer
     environment:
-      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/speakright
+      - DATABASE_URL=postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-speakright}
       - POOL_MODE=transaction
       - MAX_CLIENT_CONN=5000
       - DEFAULT_POOL_SIZE=80
     ports:
-      - "6432:5432"
+      - "127.0.0.1:6432:5432"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
   redis:
@@ -121,9 +164,14 @@ services:
     container_name: speakright-redis
     command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
 volumes:

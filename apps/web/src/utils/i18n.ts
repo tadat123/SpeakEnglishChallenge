@@ -1,4 +1,5 @@
-export type Lang = 'vi' | 'en' | 'ko';
+import type { Lang } from '@speak-right/shared';
+export type { Lang };
 
 export const TRANSLATIONS = {
   vi: {
@@ -19,7 +20,6 @@ export const TRANSLATIONS = {
     forgotPassword: 'Quên mật khẩu?',
     loginBtn: 'Đăng nhập',
     loggingIn: 'Đang vào...',
-    quickDemo: 'Trải nghiệm nhanh 1 chạm:',
     fullNameLabel: 'Họ và tên',
     emailLabel: 'Email cá nhân (Gmail)',
     samsungWarning: 'Không được sử dụng email @samsung.com. Vui lòng nhập Gmail cá nhân!',
@@ -43,7 +43,6 @@ export const TRANSLATIONS = {
     viewAll30Days: 'Xem đủ {n} ngày',
     topLeaderboardTitle: 'Bảng xếp hạng nổi bật',
     viewTop50: 'Xem Top 50',
-    todayBadge: 'Hôm nay',
     tapToStart: 'Bấm làm bài →',
     lockedBadge: 'Chưa mở',
     youBadge: 'Bạn',
@@ -51,9 +50,7 @@ export const TRANSLATIONS = {
     // Challenge Grid
     journey30Days: 'Hành trình {n} Ngày Phát Âm',
     doTodayBtn: 'Làm bài hôm nay',
-    openBadge: 'Mở',
     lockedShort: 'Khóa',
-    lockedTomorrowMsg: 'Thử thách sẽ mở vào ngày mai!',
     understoodBtn: 'Đã hiểu',
 
     // Quiz Play
@@ -88,16 +85,7 @@ export const TRANSLATIONS = {
     activitiesTitle: 'HOẠT ĐỘNG HẤP DẪN',
     activitiesHeading: 'Chuỗi Hoạt Động Bùng Nổ Cùng Speak Right 2026',
     activitiesSub: 'Tham gia thử thách, nâng trình tiếng Anh và để giọng nói của bạn được lắng nghe!',
-    bellTitle: 'RING THE GOLDEN BELL',
-    bellDesc: 'Kiểm tra kiến thức tiếng Anh và trở thành người trụ lại cuối cùng!',
-    bellChips: ['~100 thí sinh (offline)', 'Trắc nghiệm', '1 Chung kết'],
-    dubTitle: 'DUB IT RIGHT',
-    dubDesc: 'Lập đội, lồng tiếng cho nhân vật và thổi hồn vào video!',
-    dubChips: ['~3 bạn / đội', 'Lồng tiếng video', '1 Chung kết'],
     deptNote: 'Mỗi bộ phận tự tổng hợp danh sách đăng ký và tổ chức vòng sơ loại.',
-    dailyTitle: 'DAILY CHALLENGE',
-    dailyDesc: 'Mỗi ngày một bước nhỏ, tiến bộ lớn phía trước!',
-    dailyChips: ['Không giới hạn', 'Thử thách mỗi ngày', 'Tích điểm & quà'],
     viewDetails: 'Chi tiết →',
     joinDaily: 'Vào thi ngay →',
     bePartOf: 'Hãy là một phần của',
@@ -107,8 +95,6 @@ export const TRANSLATIONS = {
     lightMode: 'Sáng',
     darkMode: 'Tối',
     adminPortal: 'Trang Admin',
-    guestModeLabel: 'Chế độ Khách',
-    guestModeDesc: 'Chỉ làm bài hôm nay • Chưa lưu điểm',
     guestNotice: 'Bạn chỉ làm được bài thi của ngày hôm nay và điểm số sẽ KHÔNG được lưu trên hệ thống nếu chưa đăng nhập.',
     newChallengeAtMidnight: 'Mở bài mới 00:00',
     speakRightEventsBtn: 'Chuỗi sự kiện Speak Right',
@@ -149,7 +135,6 @@ export const TRANSLATIONS = {
     forgotPassword: 'Forgot password?',
     loginBtn: 'Sign In',
     loggingIn: 'Signing in...',
-    quickDemo: '1-Tap Quick Demo:',
     fullNameLabel: 'Full Name',
     emailLabel: 'Personal Email (Gmail)',
     samsungWarning: 'Do not use @samsung.com email. Please use your personal Gmail!',
@@ -173,7 +158,6 @@ export const TRANSLATIONS = {
     viewAll30Days: 'View all {n} days',
     topLeaderboardTitle: 'Top Leaderboard',
     viewTop50: 'View Top 50',
-    todayBadge: 'Today',
     tapToStart: 'Start quiz →',
     lockedBadge: 'Locked',
     youBadge: 'You',
@@ -181,9 +165,7 @@ export const TRANSLATIONS = {
     // Challenge Grid
     journey30Days: '{n}-Day Pronunciation Journey',
     doTodayBtn: "Play Today's Quiz",
-    openBadge: 'Open',
     lockedShort: 'Locked',
-    lockedTomorrowMsg: 'This challenge will unlock tomorrow!',
     understoodBtn: 'Got it',
 
     // Quiz Play
@@ -218,16 +200,7 @@ export const TRANSLATIONS = {
     activitiesTitle: 'EXCITING ACTIVITIES',
     activitiesHeading: 'Exciting Activities with Speak Right 2026',
     activitiesSub: 'Join the challenges, improve your English and make your voice heard!',
-    bellTitle: 'RING THE GOLDEN BELL',
-    bellDesc: 'Test your English knowledge and be the last one standing!',
-    bellChips: ['~100 participants (offline)', 'Multiple choice questions', '1 Final round only'],
-    dubTitle: 'DUB IT RIGHT',
-    dubDesc: 'Team up, give the characters a voice, and bring the video to life!',
-    dubChips: ['~3 members per team', 'Dub a given video', '1 Final round only'],
     deptNote: 'Each department will compile the registration list and organize the preliminary round.',
-    dailyTitle: 'DAILY CHALLENGE',
-    dailyDesc: 'Small steps every day, big progress ahead!',
-    dailyChips: ['No limit on participants', 'Daily quiz', 'Earn points and recognition'],
     viewDetails: 'Details →',
     joinDaily: 'Start now →',
     bePartOf: 'Be part of',
@@ -237,8 +210,6 @@ export const TRANSLATIONS = {
     lightMode: 'Light',
     darkMode: 'Dark',
     adminPortal: 'Admin Portal',
-    guestModeLabel: 'Guest Mode',
-    guestModeDesc: "Today's challenge only • Score not saved",
     guestNotice: "You can only take today's challenge and your score will NOT be saved without an account.",
     newChallengeAtMidnight: 'New quiz at 00:00',
     speakRightEventsBtn: 'Speak Right Events',
@@ -279,7 +250,6 @@ export const TRANSLATIONS = {
     forgotPassword: '비밀번호 찾기',
     loginBtn: '로그인',
     loggingIn: '로그인 중...',
-    quickDemo: '원터치 데모 체험:',
     fullNameLabel: '성명',
     emailLabel: '개인 이메일 (Gmail)',
     samsungWarning: '@samsung.com 이메일은 사용할 수 없습니다. 개인 Gmail을 입력해주세요!',
@@ -303,7 +273,6 @@ export const TRANSLATIONS = {
     viewAll30Days: '{n}일 전체 보기',
     topLeaderboardTitle: '실시간 TOP 랭킹',
     viewTop50: 'TOP 50 보기',
-    todayBadge: '오늘',
     tapToStart: '도전하기 →',
     lockedBadge: '잠김',
     youBadge: '나',
@@ -311,9 +280,7 @@ export const TRANSLATIONS = {
     // Challenge Grid
     journey30Days: '{n}일 영어 발음 마스터 여정',
     doTodayBtn: '오늘의 문제 풀기',
-    openBadge: '열림',
     lockedShort: '잠김',
-    lockedTomorrowMsg: '이 챌린지는 내일 열립니다!',
     understoodBtn: '확인',
 
     // Quiz Play
@@ -348,16 +315,7 @@ export const TRANSLATIONS = {
     activitiesTitle: '신나는 액티비티',
     activitiesHeading: 'Speak Right 2026 신나는 액티비티 시리즈',
     activitiesSub: '챌린지에 참여하고, 영어 실력을 높이고, 당신의 목소리를 들려주세요!',
-    bellTitle: 'RING THE GOLDEN BELL',
-    bellDesc: '영어 실력을 겨루고 마지막까지 살아남으세요!',
-    bellChips: ['~100명 오프라인', '객관식 퀴즈', '결승 1회'],
-    dubTitle: 'DUB IT RIGHT',
-    dubDesc: '팀을 이뤄 캐릭터에 목소리를 입히고 영상을 살려보세요!',
-    dubChips: ['팀당 ~3명', '지정 영상 더빙', '결승 1회'],
     deptNote: '각 부서에서 참가자 명단을 취합하고 예선을 진행합니다.',
-    dailyTitle: 'DAILY CHALLENGE',
-    dailyDesc: '매일 작은 한 걸음, 큰 성장으로!',
-    dailyChips: ['참가 무제한', '데일리 챌린지', '포인트 및 리워드'],
     viewDetails: '자세히 →',
     joinDaily: '지금 도전 →',
     bePartOf: '함께해요',
@@ -367,8 +325,6 @@ export const TRANSLATIONS = {
     lightMode: '밝게',
     darkMode: '어둡게',
     adminPortal: '관리자 페이지',
-    guestModeLabel: '게스트 모드',
-    guestModeDesc: '오늘 챌린지만 가능 • 미저장',
     guestNotice: '오늘의 챌린지만 가능하며 로그인하지 않으면 점수가 저장되지 않습니다.',
     newChallengeAtMidnight: '자정 00:00 새 챌린지',
     speakRightEventsBtn: 'Speak Right 이벤트 시리즈',
@@ -391,3 +347,6 @@ export const TRANSLATIONS = {
     laterGuestBtn: '나중에 (게스트 계속)',
   },
 } as const;
+
+export const I18N = TRANSLATIONS;
+export type I18nCopy = (typeof TRANSLATIONS)[Lang];

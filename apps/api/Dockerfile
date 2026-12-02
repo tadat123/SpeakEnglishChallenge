@@ -1,14 +1,20 @@
 FROM node:20-alpine
 
-RUN apk add --no-cache openssl
+RUN apk add --no-cache openssl wget
 
 WORKDIR /app
 COPY package*.json ./
-RUN npm install
-COPY prisma ./prisma/
-RUN npx prisma generate
-COPY . .
-RUN npm run build
+COPY packages/shared/package.json ./packages/shared/
+COPY apps/api/package.json ./apps/api/
+RUN npm install --workspace=@speak-right/shared --workspace=@speak-right/api
 
+COPY packages/shared ./packages/shared
+COPY apps/api ./apps/api
+
+RUN npm run build --workspace=@speak-right/shared && \
+    npx --prefix apps/api prisma generate && \
+    npm run build --workspace=@speak-right/api
+
+WORKDIR /app/apps/api
 EXPOSE 4000
-CMD ["npm", "start"]
+CMD ["node", "dist/server.js"]

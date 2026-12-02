@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import {
   CheckCircle2,
   ChevronLeft,
@@ -8,20 +8,27 @@ import {
   Zap,
 } from 'lucide-react';
 import { QuestionMediaPlayer } from '../QuestionMediaPlayer';
-import { PronunciationChallengeQ11 } from '../PronunciationChallengeQ11';
+import { type Q11SubmissionData } from '../q11/q11Data';
+import { apiFetch } from '../../utils/apiClient';
+import { useQuizAntiCheat } from '../../hooks/useQuizAntiCheat';
 import {
   ActiveQuizState,
-  Q11SubmissionData,
   SharedThemeProps,
   TabType,
   formatTimeMmSs,
 } from '../app/appTypes';
 
+const PronunciationChallengeQ11 = lazy(() =>
+  import('../PronunciationChallengeQ11').then((m) => ({
+    default: m.PronunciationChallengeQ11,
+  })),
+);
+
 interface QuizPlayViewProps extends SharedThemeProps {
   activeQuiz: ActiveQuizState;
   setActiveQuiz: React.Dispatch<React.SetStateAction<ActiveQuizState | null>>;
   token: string | null;
-  getHeaders: (withJson?: boolean) => Record<string, string>;
+  isAdmin?: boolean;
   autoNextOnSelect: boolean;
   setAutoNextOnSelect: (v: boolean) => void;
   gracePeriodNotice: string | null;
@@ -30,7 +37,7 @@ interface QuizPlayViewProps extends SharedThemeProps {
   setQ11Data: React.Dispatch<React.SetStateAction<Q11SubmissionData | null>>;
   submittingQuiz: boolean;
   onNavigateTab: (tab: TabType) => void;
-  onSpeak: (id: string, textToSpeak: string, audioUrl?: string) => void;
+  onSpeak: (id: string, textToSpeak: string, audioUrl?: string, ttsToken?: string) => void;
   onSelectOption: (question: any, optionId: string) => void;
   onSubmitQuiz: () => void;
 }
@@ -39,7 +46,7 @@ export const QuizPlayView: React.FC<QuizPlayViewProps> = ({
   activeQuiz,
   setActiveQuiz,
   token,
-  getHeaders,
+  isAdmin = false,
   autoNextOnSelect,
   setAutoNextOnSelect,
   gracePeriodNotice,
@@ -59,24 +66,27 @@ export const QuizPlayView: React.FC<QuizPlayViewProps> = ({
   t,
   L,
 }) => {
-  const answeredCount = Object.keys(activeQuiz.answers).length;
+  useQuizAntiCheat(!isAdmin);
+  const answeredCount = Object.keys(activeQuiz.answers).filter((k) =>
+    Boolean(activeQuiz.answers[k] && String(activeQuiz.answers[k]).trim().length > 0),
+  ).length;
   const hasQ11 = Array.isArray(activeQuiz.q11Words) && activeQuiz.q11Words.length > 0;
   const isQuestion11 = hasQ11 && activeQuiz.currentIndex >= activeQuiz.questions.length;
 
   const notifyEnterQ11 = (elapsedSeconds: number) => {
     if (!token) return;
-    fetch(`/api/challenges/${activeQuiz.dayNumber}/finish-q10`, {
+    apiFetch(`/api/challenges/${activeQuiz.dayNumber}/finish-q10`, {
       method: 'POST',
-      headers: getHeaders(true),
+      token,
       body: JSON.stringify({ elapsedSeconds }),
     }).catch(() => {});
   };
 
   const notifyResumeFromQ11 = () => {
     if (!token) return;
-    fetch(`/api/challenges/${activeQuiz.dayNumber}/resume-quiz`, {
+    apiFetch(`/api/challenges/${activeQuiz.dayNumber}/resume-quiz`, {
       method: 'POST',
-      headers: getHeaders(true),
+      token,
     }).catch(() => {});
   };
 
@@ -153,9 +163,9 @@ export const QuizPlayView: React.FC<QuizPlayViewProps> = ({
             </div>
             <div className={`text-[11px] font-semibold mt-0.5 ${textSecondary}`}>
               {L(
-                `Đã trả lời: ${Object.keys(activeQuiz.answers).filter((k) => Boolean(activeQuiz.answers[k])).length}/${activeQuiz.questions.length} câu tính điểm • Tự động lưu tiến độ khi thoát ra`,
-                `Answered: ${Object.keys(activeQuiz.answers).filter((k) => Boolean(activeQuiz.answers[k])).length}/${activeQuiz.questions.length} graded questions • Auto-saved`,
-                `답변 완료: ${Object.keys(activeQuiz.answers).filter((k) => Boolean(activeQuiz.answers[k])).length}/${activeQuiz.questions.length} 문항 • 자동 저장됨`
+                `Đã trả lời: ${answeredCount}/${activeQuiz.questions.length} câu tính điểm • Tự động lưu tiến độ khi thoát ra`,
+                `Answered: ${answeredCount}/${activeQuiz.questions.length} graded questions • Auto-saved`,
+                `답변 완료: ${answeredCount}/${activeQuiz.questions.length} 문항 • 자동 저장됨`
               )}
             </div>
           </div>
@@ -286,13 +296,24 @@ export const QuizPlayView: React.FC<QuizPlayViewProps> = ({
 
       {isQuestion11 ? (
         <div className="mt-3">
-          <PronunciationChallengeQ11
-            lang={lang}
-            darkMode={darkMode}
-            value={q11Data}
-            onChange={setQ11Data}
-            words={activeQuiz.q11Words}
-          />
+          <Suspense
+            fallback={
+              <div className="p-8 text-center text-sm font-bold text-slate-500">
+                <Loader2 className="w-6 h-6 animate-spin mx-auto mb-2 text-blue-600" />
+                {L('Đang tải phần luyện phát âm...', 'Loading pronunciation practice...', '발음 연습 불러오는 중...')}
+              </div>
+            }
+          >
+            <PronunciationChallengeQ11
+              lang={lang}
+              darkMode={darkMode}
+              value={q11Data}
+              onChange={setQ11Data}
+              words={activeQuiz.q11Words}
+              token={token}
+              dayNumber={activeQuiz.dayNumber}
+            />
+          </Suspense>
 
           <div className="flex items-center justify-between gap-2.5 mt-5 pt-3.5 border-t border-slate-200/60">
             <button
@@ -357,7 +378,9 @@ export const QuizPlayView: React.FC<QuizPlayViewProps> = ({
               {q.hasPromptAudio && (
                 <button
                   type="button"
-                  onClick={() => onSpeak(`prompt-${q.id}`, q.targetWord, q.promptAudioUrl)}
+                  onClick={() =>
+                    onSpeak(`prompt-${q.id}`, q.targetWord || '', q.promptAudioUrl, q.promptTtsToken)
+                  }
                   className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white flex flex-col items-center justify-center shadow-lg shadow-blue-600/30 shrink-0 active:scale-95 transition ${
                     playingAudioId === `prompt-${q.id}` ? 'ring-4 ring-blue-300 animate-pulse' : ''
                   }`}
@@ -492,7 +515,12 @@ export const QuizPlayView: React.FC<QuizPlayViewProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSpeak(optAudioKey, opt.spokenText || q.targetWord, opt.audioUrl);
+                          onSpeak(
+                            optAudioKey,
+                            opt.spokenText || q.targetWord || '',
+                            opt.audioUrl,
+                            opt.optionTtsToken,
+                          );
                         }}
                         className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition ${
                           playingAudioId === optAudioKey

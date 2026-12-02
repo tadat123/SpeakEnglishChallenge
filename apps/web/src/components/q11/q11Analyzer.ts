@@ -1,4 +1,4 @@
-import type { WorkplaceWordItem } from './q11Data';
+import type { WorkplaceWordItem } from '@speak-right/shared';
 
 const KNOWN_SYLLABLE_MAP: Record<string, string> = {
   approval: 'ơ · PRUː · vồ',

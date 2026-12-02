@@ -1,6 +1,9 @@
-import { Lang } from '../../utils/i18n';
+import { formatYmdToDmy, getTodayVnYmd, type Lang } from '@speak-right/shared';
+import { apiFetch } from '../../utils/apiClient';
 import { EventPopupItem } from '../SpeakRightEventsPopup';
 import { appDialog } from '../AppDialogProvider';
+
+export { getTodayVnYmd, formatYmdToDmy };
 
 export interface AdminDashboardProps {
   token: string;
@@ -17,21 +20,6 @@ export interface AdminDashboardProps {
   onLogout?: () => void;
 }
 
-export interface AdminThemeProps {
-  token: string;
-  darkMode: boolean;
-  lang: Lang;
-  cardBg: string;
-  subCardBg: string;
-  inputBg: string;
-  textPrimary: string;
-  textSecondary: string;
-  showMessage: (msg: string, isErr?: boolean) => void;
-}
-
-export const getTodayVnYmd = () =>
-  new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
-
 /** Tránh lặp dạng "Day 1: Day 1" khi tiêu đề mặc định đã có sẵn tiền tố Day N. */
 export const formatDayHeading = (dayNumber: number, title?: string | null): string => {
   const dayLabel = `Day ${dayNumber}`;
@@ -43,12 +31,7 @@ export const formatDayHeading = (dayNumber: number, title?: string | null): stri
   return `${dayLabel}: ${trimmed}`;
 };
 
-export const formatYmdToDmy = (ymd: string) => {
-  const parts = ymd.split('-');
-  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : ymd;
-};
-
-export interface ManualUnlockChallengeOptions {
+interface ManualUnlockChallengeOptions {
   dayNumber: number;
   totalDays: number;
   eventStatus: 'NOT_STARTED' | 'COUNTDOWN' | 'ACTIVE';
@@ -95,7 +78,7 @@ export async function confirmAndUnlockChallengeDay({
       return { performed: false };
     }
 
-    const res = await fetch('/api/admin/challenges/start-schedule', {
+    const res = await apiFetch('/api/admin/challenges/start-schedule', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -115,7 +98,7 @@ export async function confirmAndUnlockChallengeDay({
     };
   }
 
-  const res = await fetch(`/api/admin/challenges/${dayNumber}/unlock`, {
+  const res = await apiFetch(`/api/admin/challenges/${dayNumber}/unlock`, {
     method: 'PUT',
     headers,
     body: JSON.stringify({ unlockNow: true }),
@@ -178,29 +161,18 @@ export const compressImageIfNeeded = (
 
 export const ADMIN_I18N = {
   vi: {
-    headerTitle: 'Lịch Trình & Đề Thi',
-    headerSub: '',
-    exportBtn: 'Xuất Excel',
     selectDayTitle: 'Chọn Ngày Thi (Day 1 → Day {totalDays}):',
-    openStatus: '🔓 Mở',
-    lockedStatus: '🔒 Khóa',
     dayTitleLabel: 'Tên ngày thi',
-    dayDateLabel: 'Ngày tháng',
     saveDayMetaBtn: 'Lưu',
     activePlayersLabel: 'đang làm bài',
     lockDayBtn: 'Khóa',
     unlockDayBtn: 'Mở khóa',
-    nowSuffix: 'ngay',
     liveBannerTitle: '🟢 Đang có người làm bài trên',
     liveBannerProtection: 'Bảo vệ Snapshot đề thi',
     questionListTitle: 'Danh Sách Câu Hỏi',
     questionsCountUnit: 'câu',
-    questionListSub: '',
-    cloneAllBtn: 'Sao chép sang tất cả ngày',
-    bulkImportBtn: 'Nhập Excel / CSV',
     addQuestionBtn: 'Thêm Câu Hỏi',
     questionPrefix: 'Câu',
-    correctAnsBadge: 'Đáp án đúng',
     mp3Badge: '🎵 MP3',
     videoBadge: '🎬 Video',
     editBtn: 'Sửa',
@@ -273,29 +245,18 @@ export const ADMIN_I18N = {
     backToQuizShort: 'Làm bài',
   },
   en: {
-    headerTitle: 'Schedule & Challenges',
-    headerSub: '',
-    exportBtn: 'Export Excel',
     selectDayTitle: 'Select Day (Day 1 → Day {totalDays}):',
-    openStatus: '🔓 Open',
-    lockedStatus: '🔒 Locked',
     dayTitleLabel: 'Day Title',
-    dayDateLabel: 'Display Date',
     saveDayMetaBtn: 'Save',
     activePlayersLabel: 'active players',
     lockDayBtn: 'Lock',
     unlockDayBtn: 'Unlock',
-    nowSuffix: 'now',
     liveBannerTitle: '🟢 Active users on',
     liveBannerProtection: 'Snapshot Protection Active',
     questionListTitle: 'Question List',
     questionsCountUnit: 'questions',
-    questionListSub: '',
-    cloneAllBtn: 'Copy to all days',
-    bulkImportBtn: 'Import Excel / CSV',
     addQuestionBtn: 'Add Question',
     questionPrefix: 'Q',
-    correctAnsBadge: 'Correct',
     mp3Badge: '🎵 MP3',
     videoBadge: '🎬 Video',
     editBtn: 'Edit',
@@ -368,29 +329,18 @@ export const ADMIN_I18N = {
     backToQuizShort: 'Quiz',
   },
   ko: {
-    headerTitle: '일정 및 챌린지 관리',
-    headerSub: '',
-    exportBtn: '엑셀 내보내기',
     selectDayTitle: '챌린지 날짜 선택 (Day 1 → Day {totalDays}):',
-    openStatus: '🔓 열림',
-    lockedStatus: '🔒 잠김',
     dayTitleLabel: '일차 제목',
-    dayDateLabel: '표시 날짜',
     saveDayMetaBtn: '저장',
     activePlayersLabel: '명 응시 중',
     lockDayBtn: '잠금',
     unlockDayBtn: '잠금 해제',
-    nowSuffix: '즉시',
     liveBannerTitle: '🟢 응시 중인 임직원:',
     liveBannerProtection: '스냅샷 보호 활성화',
     questionListTitle: '문제 목록',
     questionsCountUnit: '문항',
-    questionListSub: '',
-    cloneAllBtn: '전체 일차 복사',
-    bulkImportBtn: 'Excel / CSV 등록',
     addQuestionBtn: '새 문제 추가',
     questionPrefix: '문항',
-    correctAnsBadge: '정답',
     mp3Badge: '🎵 MP3',
     videoBadge: '🎬 비디오',
     editBtn: '수정',

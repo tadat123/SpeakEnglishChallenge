@@ -30,9 +30,9 @@ Toàn bộ dữ liệu giả lập (mock data) của nhân viên đã được d
 
 ---
 
-## 2. Cách 1: Chạy Local Nhanh (Node.js / TypeScript - 0đ)
+## 2. Cách 1: Chạy Local Nhanh (Node.js / TypeScript)
 
-Hệ thống tích hợp sẵn **JSON Persistent Store (`apps/api/data/db.json`)** đã nạp sẵn 30 ngày thi và Bộ 10 câu hỏi chuẩn, không bắt buộc phải cài PostgreSQL ngoài khi chạy thử nghiệm.
+Ở môi trường Local, Backend API tự động dùng In-Memory Store khi chưa gắn `DATABASE_URL` / `REDIS_URL`, hoặc kết nối trực tiếp tới PostgreSQL + Redis cục bộ khi đã điền cấu hình trong `apps/api/.env` (hệ thống **không** lưu dữ liệu qua file `db.json`).
 
 ### Các bước thực hiện:
 
@@ -40,8 +40,9 @@ Hệ thống tích hợp sẵn **JSON Persistent Store (`apps/api/data/db.json`)
 # 1. Di chuyển vào thư mục dự án
 cd e:/Speak
 
-# 2. Cài đặt toàn bộ dependencies (Workspaces Monorepo)
+# 2. Cài đặt toàn bộ dependencies (Workspaces Monorepo) & build gói dùng chung
 npm install
+npm run build:shared
 
 # 3. Tạo file cấu hình môi trường cho Backend
 cp apps/api/.env.example apps/api/.env
@@ -61,14 +62,14 @@ npm run dev:web
 
 ## 3. Cách 2: Triển khai Cụm Docker Chịu Tải Cao (Postgres + PgBouncer + Redis + Nginx)
 
-Dành cho môi trường chạy thử nghiệm tải hoặc sản xuất trên VPS (DigitalOcean, Hetzner, AWS, Viettel IDC, FPT Cloud) phục vụ **20.000 – 27.000 nhân viên**.
+Dành cho môi trường sản xuất phục vụ **30.000+ nhân viên** (2.500+ người dùng đồng thời):
 
-Cụm Docker bao gồm 6 dịch vụ được cấu hình sẵn trong `docker-compose.yml`:
-1. **nginx:** Reverse proxy, cân bằng tải Least-Connections, chống DDoS & Rate Limiting.
-2. **api-1, api-2, api-3:** 3 instances Backend chạy song song không điểm nghẽn.
-3. **pgbouncer:** Connection pooler duy trì tối đa 5.000 kết nối đồng thời.
-4. **postgres:** Cơ sở dữ liệu quan hệ PostgreSQL 16 Alpine.
-5. **redis:** Bộ nhớ đệm bảng xếp hạng (Leaderboard ZSET) và Rate Limiter.
+Cụm Docker bao gồm các dịch vụ được cấu hình sẵn trong `docker-compose.yml`:
+1. **nginx:** Reverse proxy, cân bằng tải Least-Connections, phục vụ trực tiếp file tĩnh Frontend PWA & `/api/uploads/`, chống DDoS & Rate Limiting.
+2. **api-1, api-2, api-3:** 3 instances Backend stateless chạy song song không điểm nghẽn.
+3. **pgbouncer:** Connection pooler duy trì tối đa 5.000 kết nối đồng thời tới PostgreSQL.
+4. **postgres:** Cơ sở dữ liệu quan hệ PostgreSQL 16 Alpine (Single Source of Truth).
+5. **redis:** Lưu phiên làm bài thi (`ActiveQuizSession`), Leaderboard cache, Shared IP Jail, Cron Leader Election & Pub/Sub đồng bộ cache giữa 3 container.
 
 ### Các lệnh khởi chạy:
 
@@ -92,44 +93,12 @@ docker compose down
 
 ---
 
-## 4. Cách 3: Triển khai Đám Mây Miễn Phí (Render.com + Supabase + Upstash)
+## 4. Triển khai Đám Mây (Vercel Frontend + Cloud/VM Backend)
 
-Nếu bạn không muốn quản lý máy chủ VPS, bạn có thể triển khai hoàn toàn miễn phí trên Cloud:
+Bạn có thể deploy Frontend trên **Vercel** (`apps/web`, cấu hình biến `VITE_API_URL` trỏ về URL Backend HTTPS qua Cloudflare Tunnel) hoặc phục vụ chung qua **Nginx** ngay trên VM.
 
-### Bước 4.1: Tạo Database PostgreSQL Miễn phí trên Supabase hoặc Neon
-1. Đăng ký tại **https://supabase.com** (hoặc **https://neon.tech**) bằng tài khoản GitHub.
-2. Tạo New Project (chọn khu vực Singapore để có độ trễ thấp nhất về Việt Nam).
-3. Copy chuỗi kết nối: `DATABASE_URL="postgresql://postgres:[PASSWORD]@[HOST]:5432/postgres"`
-
-### Bước 4.2: Tạo Redis Miễn phí trên Upstash (Tùy chọn)
-1. Đăng nhập **https://upstash.com** bằng GitHub.
-2. Tạo New Redis Database.
-3. Copy chuỗi kết nối: `REDIS_URL="rediss://default:[TOKEN]@[HOST]:6379"`
-
-### Bước 4.3: Deploy Backend lên Render.com từ file render.yaml
-File **`render.yaml`** đã được cấu hình sẵn ở thư mục gốc:
-1. Đăng nhập **https://dashboard.render.com** bằng GitHub `tadat123`.
-2. Bấm **New +** $\rightarrow$ **Blueprint** $\rightarrow$ Chọn repo `tadat123/SpeakEnglishChallenge`.
-3. Render sẽ tự động cấu hình:
-   - Root Directory: `apps/api`
-   - Build Command: `npm install && npm run build`
-   - Start Command: `npm start`
-4. Điền các biến môi trường:
-   - `DATABASE_URL`: Dán link Supabase PostgreSQL
-   - `REDIS_URL`: Dán link Upstash Redis
-   - `SMTP_USER`: Gmail của bạn
-   - `SMTP_PASS`: Mật khẩu ứng dụng Gmail (16 ký tự)
-   - `FRONTEND_URL`: Link GitHub Pages `https://tadat123.github.io/SpeakEnglishChallenge`
-5. Bấm **Apply**. Sau khoảng 2 phút, Render sẽ cấp cho bạn một URL Backend, ví dụ:
-   `https://speak-right-2026-api.onrender.com`
-
-### Bước 4.4: Nối Frontend GitHub Pages với Backend Render
-1. Mở trang quản lý biến GitHub:
-   👉 **https://github.com/tadat123/SpeakEnglishChallenge/settings/variables/actions**
-2. Bấm **New repository variable**:
-   - **Name:** `VITE_API_URL`
-   - **Value:** `https://speak-right-2026-api.onrender.com` (URL backend Render của bạn)
-3. Vào tab **Actions** $\rightarrow$ chọn workflow **Deploy Speak Right 2026 to GitHub Pages** $\rightarrow$ bấm **Re-run all jobs**. Frontend trên GitHub Pages sẽ tự động trỏ về Backend thật!
+1. Tạo PostgreSQL (Supabase / Neon / VM Postgres) và Redis (Upstash / VM Redis).
+2. Điền đầy đủ biến môi trường trong `.env`: `JWT_SECRET`, `ADMIN_DEFAULT_PASSWORD`, `DATABASE_URL`, `DIRECT_URL`, `REDIS_URL`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `SMTP_USER`, `SMTP_PASS`, `FRONTEND_URL`.
 
 ---
 
@@ -166,14 +135,19 @@ NODE_ENV=production
 JWT_SECRET=speak-right-2026-super-secret-jwt-key
 FRONTEND_URL=https://tadat123.github.io/SpeakEnglishChallenge
 
-# ==================== CƠ SỞ DỮ LIỆU (TÙY CHỌN) ====================
-# Để trống nếu muốn chạy Local JSON Store (apps/api/data/db.json)
-DATABASE_URL=""
-DIRECT_URL=""
+# ==================== CƠ SỞ DỮ LIỆU POSTGRESQL ====================
+# Khuyến nghị trỏ DATABASE_URL qua PgBouncer trên production và DIRECT_URL trực tiếp về PostgreSQL
+DATABASE_URL="postgresql://postgres:postgres@localhost:5432/speakright"
+DIRECT_URL="postgresql://postgres:postgres@localhost:5432/speakright"
 
-# ==================== REDIS CACHE (TÙY CHỌN) ====================
-# Để trống nếu muốn dùng In-Memory Leaderboard Cache tích hợp sẵn
+# ==================== REDIS (SESSIONS, CACHE, IP JAIL, CRON LOCK) ====================
+# Để trống nếu chạy dev đơn node (tự động fallback về In-Memory)
 REDIS_URL=""
+
+# ==================== VAPID WEB PUSH KEYS ====================
+VAPID_PUBLIC_KEY=""
+VAPID_PRIVATE_KEY=""
+VAPID_SUBJECT="mailto:admin.speakright@gmail.com"
 
 # ==================== GMAIL SMTP GỬI MAIL THẬT ====================
 SMTP_HOST=smtp.gmail.com
@@ -206,5 +180,4 @@ SMTP_FROM="Speak Right Challenge 2026 <no-reply@speakright2026.com>"
 | `PUT` | `/api/admin/challenges/:day/questions/:id`| **Admin only** | Sửa nội dung/đáp án câu hỏi |
 | `DELETE`| `/api/admin/challenges/:day/questions/:id`| **Admin only** | Xóa câu hỏi |
 | `POST` | `/api/admin/challenges/:day/clone-to-all` | **Admin only** | Đồng bộ đề của 1 ngày sang cả 30 ngày |
-| `POST` | `/api/admin/upload-media` | **Admin only** | Tải lên file Audio (.mp3/.wav) hoặc Video (.mp4) |
-| `POST` | `/api/admin/reseed` | **Admin only** | Nạp lại 30 ngày và Bộ 10 câu hỏi chuẩn gốc |
+| `POST` | `/api/admin/upload-media` | **Admin only** | Tải lên file Audio/Video/Ảnh (Multipart hoặc Base64) |

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Send, Sparkles } from 'lucide-react';
 import { appDialog } from '../AppDialogProvider';
+import { apiFetch } from '../../utils/apiClient';
 import { AdminPushSection } from './AdminPushSection';
 
 interface AdminNotificationsTabProps {
@@ -98,11 +99,6 @@ export const AdminNotificationsTab: React.FC<AdminNotificationsTabProps> = ({
 }) => {
   const [sendingNotif, setSendingNotif] = useState<boolean>(false);
 
-  const headers = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-
   const handleSendPersonalizedNotif = async () => {
     if (!notifTitle.trim() || !notifBody.trim()) {
       showMessage('Vui lòng nhập đầy đủ tiêu đề và nội dung thông báo', true);
@@ -114,9 +110,9 @@ export const AdminNotificationsTab: React.FC<AdminNotificationsTabProps> = ({
     }
     setSendingNotif(true);
     try {
-      const res = await fetch('/api/admin/notifications/send', {
+      const res = await apiFetch('/api/admin/notifications/send', {
         method: 'POST',
-        headers,
+        token,
         body: JSON.stringify({
           targetType: notifTargetType,
           targetValue: notifTargetValue,
@@ -146,9 +142,9 @@ export const AdminNotificationsTab: React.FC<AdminNotificationsTabProps> = ({
 
   const handleSavePushConfig = async (resetTodayQuota = false) => {
     try {
-      const res = await fetch('/api/admin/push/config', {
+      const res = await apiFetch('/api/admin/push/config', {
         method: 'PUT',
-        headers,
+        token,
         body: JSON.stringify({
           spreadWindowSeconds: Number(spreadWindowSeconds),
           minIntervalMs: Number(minIntervalMs),
@@ -199,9 +195,9 @@ export const AdminNotificationsTab: React.FC<AdminNotificationsTabProps> = ({
     type: 'NEW_DAY_UNLOCKED' | 'NEW_TOP_1' | 'UNSTUDIED_REMINDER',
     force = false
   ) => {
-    const res = await fetch('/api/admin/push/trigger', {
+    const res = await apiFetch('/api/admin/push/trigger', {
       method: 'POST',
-      headers,
+      token,
       body: JSON.stringify({
         type,
         dayNumber: selectedDay,

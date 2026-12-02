@@ -9,9 +9,9 @@ import {
   X,
 } from 'lucide-react';
 
-export type DialogVariant = 'danger' | 'warning' | 'primary' | 'info';
+type DialogVariant = 'danger' | 'warning' | 'primary' | 'info';
 
-export interface ConfirmDialogOptions {
+interface ConfirmDialogOptions {
   title: string;
   message: string;
   confirmText?: string;
@@ -19,13 +19,13 @@ export interface ConfirmDialogOptions {
   variant?: DialogVariant;
 }
 
-export interface PromptDialogOptions extends ConfirmDialogOptions {
+interface PromptDialogOptions extends ConfirmDialogOptions {
   defaultValue?: string;
   placeholder?: string;
   inputType?: 'text' | 'password';
 }
 
-export interface AlertDialogOptions {
+interface AlertDialogOptions {
   title: string;
   message: string;
   confirmText?: string;

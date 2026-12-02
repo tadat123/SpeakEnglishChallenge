@@ -1,27 +1,28 @@
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { EventPopupItem } from '@speak-right/shared';
 import { store } from '../services/store.js';
 import { pushService } from '../services/pushNotification.js';
+import { pushSubscribeSchema } from '../utils/validators.js';
 
-export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime: string) {
+export function registerPushAndEventRoutes(app: FastifyInstance, apiVersion: string) {
   app.get('/api/push/vapid-public-key', async () => ({
     publicKey: pushService.getVapidPublicKey(),
   }));
 
-  app.post('/api/push/subscribe', async (request: any, reply) => {
-    const body = (request.body || {}) as {
-      subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
-      deviceId?: string | null;
-      employeeId?: string | null;
-      fullName?: string | null;
-      isPwaInstalled?: boolean;
-      userAgent?: string;
-    };
+  app.post('/api/push/subscribe', async (request, reply) => {
+    const parsed = pushSubscribeSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({ message: 'Dữ liệu đăng ký thông báo không hợp lệ.' });
+    }
+    const body = parsed.data;
 
     let authUserId: string | null = null;
     try {
       await request.jwtVerify();
       if (request.user?.sub) authUserId = request.user.sub;
-    } catch {}
+    } catch {
+      // ignore unauthenticated
+    }
 
     if (!authUserId) {
       return reply.code(401).send({
@@ -30,13 +31,20 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
       });
     }
 
-    const endpoint =
-      body.subscription?.endpoint ||
-      `https://pwa-client.speakright.local/device/${authUserId}${body.deviceId ? `-${body.deviceId}` : ''}`;
+    const endpoint = body.subscription?.endpoint?.trim() || '';
+    const p256dh = body.subscription?.keys?.p256dh?.trim() || '';
+    const auth = body.subscription?.keys?.auth?.trim() || '';
 
-    const record = store.upsertPwaSubscription({
+    if (!endpoint || endpoint.includes('speakright.local') || !p256dh || !auth) {
+      return reply.code(400).send({
+        message:
+          'Thiết bị chưa khởi tạo được kênh Web Push thật (cần HTTPS và cài PWA ngoài màn hình chính).',
+      });
+    }
+
+    const record = await store.upsertPwaSubscription({
       endpoint,
-      keys: body.subscription?.keys,
+      keys: { p256dh, auth },
       userId: authUserId,
       deviceId: body.deviceId || null,
       employeeId: body.employeeId || null,
@@ -51,76 +59,90 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
     });
   });
 
-  app.post('/api/push/unsubscribe', async (request: any) => {
-    const { endpoint, deviceId } = (request.body || {}) as { endpoint?: string; deviceId?: string | null };
-    let authUserId: string | null = null;
-    try {
-      await request.jwtVerify();
-      if (request.user?.sub) authUserId = request.user.sub;
-    } catch {}
-    store.unbindDeviceSubscriptions(authUserId, endpoint || null, deviceId || null);
-    return { message: 'Đã tắt nhận thông báo PWA trên thiết bị này.' };
-  });
+  app.post<{ Body: { endpoint?: string; deviceId?: string | null } }>(
+    '/api/push/unsubscribe',
+    async (request) => {
+      const { endpoint, deviceId } = request.body || {};
+      let authUserId: string | null = null;
+      try {
+        await request.jwtVerify();
+        if (request.user?.sub) authUserId = request.user.sub;
+      } catch {
+        // ignore
+      }
+      await store.unbindDeviceSubscriptions(authUserId, endpoint || null, deviceId || null);
+      return { message: 'Đã tắt nhận thông báo PWA trên thiết bị này.' };
+    }
+  );
 
-  app.get('/api/push/poll', async (request: any, reply: any) => {
-    const since = Number(request.query?.since || 0);
-    const deviceId = (request.query?.deviceId as string) || null;
+  app.get<{ Querystring: { since?: string; deviceId?: string } }>(
+    '/api/push/poll',
+    async (request, reply) => {
+      const since = Number(request.query?.since || 0);
+      const deviceId = request.query?.deviceId || null;
 
-    let authUserId: string | null = null;
-    try {
-      await request.jwtVerify();
-      if (request.user?.sub) authUserId = request.user.sub;
-    } catch {}
+      let authUserId: string | null = null;
+      try {
+        await request.jwtVerify();
+        if (request.user?.sub) authUserId = request.user.sub;
+      } catch {
+        // ignore
+      }
 
-    reply.header('Cache-Control', 'no-store');
+      reply.header('Cache-Control', 'no-store');
 
-    if (!authUserId) {
+      if (!authUserId) {
+        return {
+          notifications: [],
+          serverTime: Date.now(),
+          apiVersion,
+          stateVersion: store.getStateVersion(),
+        };
+      }
+
+      const lastNotifTime = store.getLastNotificationTimestamp();
+      if (since > 0 && since >= lastNotifTime) {
+        reply.header('X-Notif-Cache', 'HIT-EMPTY');
+        return {
+          notifications: [],
+          serverTime: Date.now(),
+          apiVersion,
+          stateVersion: store.getStateVersion(),
+        };
+      }
+
+      const user = await store.findUserById(authUserId);
+      const notifications = store.getRecentInAppNotifications(authUserId, since, {
+        forPushPoll: true,
+        deviceId,
+        userCreatedAt: user?.createdAt,
+      });
+
+      if (notifications.length > 0) {
+        store.markNotificationsDelivered(
+          notifications.map((n) => n.id),
+          authUserId,
+          deviceId
+        );
+      }
+
       return {
-        notifications: [],
+        notifications,
         serverTime: Date.now(),
-        serverBootTime,
-        dbMtime: store.getLastMtime(),
+        apiVersion,
+        stateVersion: store.getStateVersion(),
       };
     }
+  );
 
-    const lastNotifTime = store.getLastNotificationTimestamp();
-    if (since > 0 && since >= lastNotifTime) {
-      reply.header('X-Notif-Cache', 'HIT-EMPTY');
-      return {
-        notifications: [],
-        serverTime: Date.now(),
-        serverBootTime,
-        dbMtime: store.getLastMtime(),
-      };
-    }
-
-    const notifications = store.getRecentInAppNotifications(authUserId, since, {
-      forPushPoll: true,
-      deviceId,
-    });
-
-    if (notifications.length > 0) {
-      store.markNotificationsDelivered(
-        notifications.map((n) => n.id),
-        authUserId,
-        deviceId
-      );
-    }
-
-    return {
-      notifications,
-      serverTime: Date.now(),
-      serverBootTime,
-      dbMtime: store.getLastMtime(),
-    };
-  });
-
-  app.get('/api/notifications', async (request: any, reply: any) => {
+  app.get('/api/notifications', async (request, reply) => {
     let userId: string | null = null;
     try {
       await request.jwtVerify();
       if (request.user?.sub) userId = request.user.sub;
-    } catch {}
+    } catch {
+      // ignore
+    }
 
     reply.header('Cache-Control', 'no-store');
 
@@ -128,7 +150,10 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
       return { notifications: [], total: 0, serverTime: Date.now() };
     }
 
-    const list = store.getRecentInAppNotifications(userId, 0);
+    const user = await store.findUserById(userId);
+    const list = store.getRecentInAppNotifications(userId, 0, {
+      userCreatedAt: user?.createdAt,
+    });
     const sorted = [...list]
       .sort((a, b) => new Date(b.deliveredAt).getTime() - new Date(a.deliveredAt).getTime())
       .slice(0, 50);
@@ -138,11 +163,14 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
 
   app.get(
     '/api/admin/push/status',
-    { preHandler: [(app as any).requireAdmin] },
+    { preHandler: [app.requireAdmin] },
     async () => {
-      const pwaSubs = store.getPwaSubscriptions(true);
-      const unstudiedList = store.getUnstudiedAccountsWithPwa();
-      const leaderboard = store.getLeaderboard();
+      const [pwaSubs, unstudiedList, leaderboard, campaigns] = await Promise.all([
+        store.getPwaSubscriptions(true),
+        store.getUnstudiedAccountsWithPwa(),
+        store.getLeaderboard(),
+        store.getPushCampaigns(),
+      ]);
       const latestDay = store.getLatestUnlockedChallenge();
 
       return {
@@ -170,30 +198,32 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
           },
         },
         subscriptions: pwaSubs,
-        campaigns: store.getPushCampaigns(),
+        campaigns,
       };
     }
   );
 
-  app.put(
+  app.put<{
+    Body: {
+      spreadWindowSeconds?: number;
+      minIntervalMs?: number;
+      maxIntervalMs?: number;
+      autoRemindUnstudied?: boolean;
+      morningHour?: number;
+      morningMinute?: number;
+      eveningTop1Hour?: number;
+      eveningTop1Minute?: number;
+      nightUnstudiedHour?: number;
+      nightUnstudiedMinute?: number;
+      resetTodayQuota?: boolean;
+    };
+  }>(
     '/api/admin/push/config',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any) => {
-      const body = (request.body || {}) as {
-        spreadWindowSeconds?: number;
-        minIntervalMs?: number;
-        maxIntervalMs?: number;
-        autoRemindUnstudied?: boolean;
-        morningHour?: number;
-        morningMinute?: number;
-        eveningTop1Hour?: number;
-        eveningTop1Minute?: number;
-        nightUnstudiedHour?: number;
-        nightUnstudiedMinute?: number;
-        resetTodayQuota?: boolean;
-      };
+    { preHandler: [app.requireAdmin] },
+    async (request) => {
+      const body = request.body || {};
 
-      const updated = store.updatePushConfig({
+      const updated = await store.updatePushConfig({
         ...(body.spreadWindowSeconds !== undefined
           ? { spreadWindowSeconds: Math.max(3, Math.min(3600, Number(body.spreadWindowSeconds))) }
           : {}),
@@ -244,15 +274,17 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
     }
   );
 
-  app.post(
+  app.post<{
+    Body: {
+      type: 'NEW_DAY_UNLOCKED' | 'NEW_TOP_1' | 'UNSTUDIED_REMINDER';
+      dayNumber?: number;
+      force?: boolean;
+    };
+  }>(
     '/api/admin/push/trigger',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
-      const { type, dayNumber, force } = (request.body || {}) as {
-        type: 'NEW_DAY_UNLOCKED' | 'NEW_TOP_1' | 'UNSTUDIED_REMINDER';
-        dayNumber?: number;
-        force?: boolean;
-      };
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      const { type, dayNumber, force } = request.body || {};
 
       const qStatus = pushService.getQueueStatus();
 
@@ -267,7 +299,7 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
         const targetDay =
           (dayNumber ? store.getChallengeByDay(Number(dayNumber)) : undefined) ||
           store.getLatestUnlockedChallenge();
-        const campaign = pushService.enqueueNewDayUnlocked(targetDay);
+        const campaign = await pushService.enqueueNewDayUnlocked(targetDay);
         return {
           message: `🔥 Đã phát thông báo 07:00 sáng: "TOP 1 đã lộ diện – Bài thi mới đã mở!" (${targetDay.title}) tới quả chuông 🔔 & ${campaign.totalTargets} thiết bị PWA!`,
           campaign,
@@ -282,10 +314,10 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
               '🛡️ Chống spam: Hôm nay đã gửi thông báo "19:00 Khen ngợi" (1 lần/ngày) rồi! Bấm "Gửi lại (Force)" nếu bạn vẫn muốn phát thêm.',
           });
         }
-        const lb = store.getLeaderboard();
+        const lb = await store.getLeaderboard();
         const top1 = lb.find((u) => u.totalScore > 0) || lb[0] || null;
         const top2 = lb[1] || null;
-        const campaign = pushService.enqueueNewTop1(top1, top2);
+        const campaign = await pushService.enqueueNewTop1(top1, top2);
         return {
           message: `🌟 Đã phát bản tin Khen ngợi 19:00 tới quả chuông 🔔 & ${campaign.totalTargets} thiết bị PWA!`,
           campaign,
@@ -300,8 +332,8 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
               '🛡️ Chống spam: Hôm nay đã gửi thông báo "21:00 Cảnh báo chưa làm bài" (1 lần/ngày) rồi! Bấm "Gửi lại (Force)" nếu bạn vẫn muốn phát thêm.',
           });
         }
-        const unstudiedCount = store.getUnstudiedAccountsWithPwa().length;
-        const campaign = pushService.enqueueUnstudiedAccountsReminder();
+        const unstudiedCount = (await store.getUnstudiedAccountsWithPwa()).length;
+        const campaign = await pushService.enqueueUnstudiedAccountsReminder();
         return {
           message:
             unstudiedCount > 0
@@ -315,39 +347,35 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
     }
   );
 
-  // Events CRUD & visibility endpoints
-  app.get('/api/public/events', async (_request, reply) => {
-    reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-    return { events: store.getEvents(true) };
-  });
-
-  app.get('/api/events', async (request: any, reply) => {
+  app.get('/api/events', async (request, reply) => {
     reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     let isAdmin = false;
     try {
       const authHeader = request.headers.authorization;
       if (authHeader && authHeader.startsWith('Bearer ')) {
-        const decoded: any = app.jwt.verify(authHeader.substring(7));
+        const decoded = app.jwt.verify<{ role?: string }>(authHeader.substring(7));
         if (decoded && decoded.role === 'ADMIN') isAdmin = true;
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
     return { events: store.getEvents(!isAdmin) };
   });
 
-  app.get('/api/admin/events', { preHandler: [(app as any).requireAdmin] }, async (_request, reply) => {
+  app.get('/api/admin/events', { preHandler: [app.requireAdmin] }, async (_request, reply) => {
     reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     return { events: store.getEvents(false) };
   });
 
-  app.post(
+  app.post<{ Body: Partial<EventPopupItem> }>(
     '/api/admin/events',
-    { bodyLimit: 15 * 1024 * 1024, preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { bodyLimit: 15 * 1024 * 1024, preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const body = request.body || {};
       if (!body.titleA && !body.titleC) {
         return reply.status(400).send({ message: 'Vui lòng nhập tiêu đề sự kiện.' });
       }
-      const newEvent = store.createEvent(body);
+      const newEvent = await store.createEvent(body);
       return {
         message: 'Đã tạo sự kiện mới thành công!',
         event: newEvent,
@@ -356,11 +384,11 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
     }
   );
 
-  app.put(
+  app.put<{ Params: { id: string }; Body: Partial<EventPopupItem> }>(
     '/api/admin/events/:id',
-    { bodyLimit: 15 * 1024 * 1024, preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
-      const updated = store.updateEvent(request.params.id, request.body || {});
+    { bodyLimit: 15 * 1024 * 1024, preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      const updated = await store.updateEvent(request.params.id, request.body || {});
       if (!updated) {
         return reply.status(404).send({ message: 'Không tìm thấy sự kiện cần cập nhật.' });
       }
@@ -372,8 +400,12 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
     }
   );
 
-  const toggleEventHandler = async (request: any, reply: any) => {
-    const updated = store.toggleEventVisibility(request.params.id);
+  const toggleEventHandler = async (
+    request: FastifyRequest,
+    reply: FastifyReply
+  ) => {
+    const { id } = request.params as { id: string };
+    const updated = await store.toggleEventVisibility(id);
     if (!updated) {
       return reply.status(404).send({ message: 'Không tìm thấy sự kiện cần đổi trạng thái.' });
     }
@@ -386,19 +418,23 @@ export function registerPushAndEventRoutes(app: FastifyInstance, serverBootTime:
     };
   };
 
-  app.patch('/api/admin/events/:id/toggle', { preHandler: [(app as any).requireAdmin] }, toggleEventHandler);
-  app.post('/api/admin/events/:id/toggle', { preHandler: [(app as any).requireAdmin] }, toggleEventHandler);
+  app.patch('/api/admin/events/:id/toggle', { preHandler: [app.requireAdmin] }, toggleEventHandler);
+  app.post('/api/admin/events/:id/toggle', { preHandler: [app.requireAdmin] }, toggleEventHandler);
 
-  app.delete('/api/admin/events/:id', { preHandler: [(app as any).requireAdmin] }, async (request: any, reply) => {
-    const success = store.deleteEvent(request.params.id);
-    if (!success) {
-      return reply.status(404).send({ message: 'Không tìm thấy sự kiện cần xóa.' });
+  app.delete<{ Params: { id: string } }>(
+    '/api/admin/events/:id',
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      const success = await store.deleteEvent(request.params.id);
+      if (!success) {
+        return reply.status(404).send({ message: 'Không tìm thấy sự kiện cần xóa.' });
+      }
+      return { message: 'Đã xóa sự kiện thành công!', events: store.getEvents(false) };
     }
-    return { message: 'Đã xóa sự kiện thành công!', events: store.getEvents(false) };
-  });
+  );
 
-  app.post('/api/admin/events/reset', { preHandler: [(app as any).requireAdmin] }, async () => ({
+  app.post('/api/admin/events/reset', { preHandler: [app.requireAdmin] }, async () => ({
     message: 'Đã khôi phục 3 sự kiện mẫu ban đầu của Speak Right 2026 thành công!',
-    events: store.resetEventsToDefault(),
+    events: await store.resetEventsToDefault(),
   }));
 }

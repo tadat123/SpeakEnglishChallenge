@@ -1,18 +1,10 @@
-export interface WorkplaceWordItem {
-  id: number;
-  word: string;
-  spokenText: string;
-  ipa: string;
-  syllables?: string;
-  meaningVi: string;
-  meaningEn: string;
-  meaningKo: string;
-  tipVi: string;
-  tipEn: string;
-  tipKo: string;
-  tip?: string;
-  imageUrl?: string;
-}
+import type {
+  Q11SubmissionData,
+  Q11WordRecordingResult,
+  WorkplaceWordItem,
+} from '@speak-right/shared';
+
+export type { Q11SubmissionData, Q11WordRecordingResult };
 
 export const WORKPLACE_10_WORDS: WorkplaceWordItem[] = [
   {
@@ -147,87 +139,80 @@ export const WORKPLACE_10_WORDS: WorkplaceWordItem[] = [
   },
 ];
 
-export const WORKPLACE_5_WORDS: WorkplaceWordItem[] = WORKPLACE_10_WORDS.slice(0, 5);
-
-export interface Q11SubmissionData {
-  submitted: boolean;
-  recordedDurationSec: number;
-  recognizedTranscript: string;
-  overallAccuracy: number;
-  wordResults: {
-    word: string;
-    ipa: string;
-    syllables?: string;
-    imageUrl?: string;
-    matched: boolean;
-    score: number;
-    tip: string;
-  }[];
-  aiSummaryFeedback: string;
-  submittedAt: string;
-}
-
 export const Q11_TEXT = {
   vi: {
     badge: 'Câu 11 • Tự Luyện Phát Âm 🎙️ (Không tính giờ & Không tính điểm thi)',
     title: 'Hướng Dẫn Cách Đọc & Luyện Phát Âm 5 Từ Thông Dụng Trong Công Ty',
     subtitle:
-      'Nghe mẫu 5 từ bên dưới, xem hướng dẫn cách đọc tách âm kèm hình ảnh / GIF khẩu hình miệng và thu âm để tự nghe lại đối chiếu!',
+      'Nghe mẫu từng từ bên dưới, bấm thu âm lẻ từng từ để tự nghe lại và so sánh trực tiếp với phát âm chuẩn!',
     untimedBanner:
       '⏱️ Đã chốt giờ thi cho phần câu hỏi chính thức. Phần luyện đọc 5 từ này là tự luyện bổ trợ – hoàn toàn KHÔNG tính giờ và KHÔNG tính điểm vào Bảng xếp hạng!',
-    listenAllHint: 'Bấm vào từng từ để nghe phát âm chuẩn & xem cách đọc kèm hình minh họa',
+    listenAllHint: 'Bấm nghe phát âm chuẩn & thu âm từng từ bên dưới',
     howToReadLabel: 'Cách đọc dễ nhớ',
     mouthTipLabel: 'Khẩu hình & Nhấn trọng âm',
-    recordBtn: '🎙️ Thu âm giọng đọc để tự đối chiếu',
-    stopBtn: '⏹️ Dừng Ghi âm',
-    recordingStatus: 'Đang thu âm giọng đọc của bạn... Hãy đọc lần lượt 5 từ trên theo hướng dẫn!',
-    playMyVoiceBtn: '▶️ Nghe lại giọng của bạn',
-    reRecordBtn: '🎙️ Thu âm lại',
+    recordWordBtn: 'Thu âm từ này',
+    reRecordWordBtn: 'Thu âm lại',
+    stopWordBtn: 'Dừng thu',
+    uploadingWord: 'Đang lưu bản thu...',
+    savedWordBadge: 'Đã lưu trên hệ thống',
+    guestLocalBadge: 'Lưu tạm trên máy (Khách)',
+    myVoiceLabel: 'Giọng đọc của bạn',
     submitBtn: '✅ Đánh dấu đã luyện đọc xong Câu 11',
     submittedBadge: '✅ Đã hoàn thành tự luyện phát âm Câu 11',
     guideTitle: '📖 Tổng hợp cách đọc & mẹo phát âm 5 từ hôm nay',
     storageNote:
-      '🔒 Bản thu âm chỉ lưu tạm trên trình duyệt của bạn để bạn tự nghe lại và so sánh với phát âm mẫu.',
+      '☁️ Bản thu âm từng từ được nén nhẹ và lưu vào tài khoản của bạn để bạn có thể bấm nghe lại bất cứ lúc nào sau khi nộp bài (thu lại sẽ tự ghi đè bản cũ).',
+    guestStorageNote:
+      '💡 Bạn đang ở chế độ Khách: bản thu chỉ nghe lại tạm thời trên trình duyệt. Hãy đăng nhập để lưu file nghe vĩnh viễn vào tài khoản!',
   },
   en: {
     badge: 'Question 11 • Pronunciation Practice 🎙️ (Untimed & Not Graded for Exam)',
     title: 'Pronunciation Guide & Voice Practice for 5 Workplace Words',
     subtitle:
-      'Listen to the 5 words below, follow the syllable breakdown & visual guide (image/GIF), and record your voice to compare!',
+      'Listen to each word below, record each word individually, and replay your voice right away to compare with the model pronunciation!',
     untimedBanner:
       '⏱️ Exam timer stopped after the official questions. This 5-word pronunciation exercise is untimed practice and does NOT affect your ranking!',
-    listenAllHint: 'Tap any word card to hear standard pronunciation & view reading guide',
+    listenAllHint: 'Listen to standard pronunciation & record each word individually',
     howToReadLabel: 'Syllable Guide',
     mouthTipLabel: 'Mouth & Stress Tip',
-    recordBtn: '🎙️ Record Your Voice to Compare',
-    stopBtn: '⏹️ Stop Recording',
-    recordingStatus: 'Recording your voice... Please read the 5 workplace words aloud!',
-    playMyVoiceBtn: '▶️ Listen to Your Recording',
-    reRecordBtn: '🎙️ Record Again',
+    recordWordBtn: 'Record this word',
+    reRecordWordBtn: 'Record again',
+    stopWordBtn: 'Stop',
+    uploadingWord: 'Saving recording...',
+    savedWordBadge: 'Saved to your account',
+    guestLocalBadge: 'Temporary (Guest)',
+    myVoiceLabel: 'Your recording',
     submitBtn: '✅ Mark Question 11 Practice as Done',
     submittedBadge: '✅ Question 11 Pronunciation Practice Completed',
     guideTitle: '📖 Pronunciation Guide Summary',
     storageNote:
-      '🔒 Your voice recording stays in your browser for self-listening and comparison.',
+      '☁️ Each word recording is lightly compressed and saved to your account so you can replay what you spoke anytime after submitting.',
+    guestStorageNote:
+      '💡 Guest mode: recordings play locally in this browser only. Log in to save your recordings to your account!',
   },
   ko: {
     badge: '문항 11 • 발음 연습 🎙️ (시간 미측정 & 시험 점수 미반영)',
-    title: '사내 필수 영단어 5개 읽는 법 가이드 및 녹음 연습',
+    title: '사내 필수 영단어 5개 읽는 법 가이드 및 단어별 녹음 연습',
     subtitle:
-      '아래 5개 단어의 원어민 발음과 읽는 법(이미지/GIF 가이드)을 확인하고, 직접 녹음하여 비교해 보세요!',
+      '아래 5개 단어의 원어민 발음을 듣고 단어별로 직접 녹음하여 바로 다시 들으며 비교해 보세요!',
     untimedBanner:
       '⏱️ 공식 문항 완료 후 시험 타이머가 정지되었습니다. 본 5단어 발음 연습은 시간 및 랭킹 점수에 전혀 반영되지 않습니다!',
-    listenAllHint: '단어 카드를 누르면 원어민 발음과 발음 가이드를 확인할 수 있습니다',
+    listenAllHint: '각 단어의 원어민 발음을 듣고 개별적으로 녹음해 보세요',
     howToReadLabel: '발음 읽기 가이드',
     mouthTipLabel: '입모양 & 강세 팁',
-    recordBtn: '🎙️ 내 발음 녹음하여 비교하기',
-    stopBtn: '⏹️ 녹음 중지',
-    recordingStatus: '음성을 녹음 중입니다... 위 5개 단어를 차례대로 읽어주세요!',
-    playMyVoiceBtn: '▶️ 내 녹음 다시 듣기',
-    reRecordBtn: '🎙️ 다시 녹음',
+    recordWordBtn: '이 단어 녹음',
+    reRecordWordBtn: '다시 녹음',
+    stopWordBtn: '녹음 중지',
+    uploadingWord: '녹음 저장 중...',
+    savedWordBadge: '계정에 저장됨',
+    guestLocalBadge: '임시 저장 (게스트)',
+    myVoiceLabel: '내 녹음',
     submitBtn: '✅ 문항 11 발음 연습 완료 표시',
     submittedBadge: '✅ 문항 11 자율 발음 연습 완료',
     guideTitle: '📖 오늘의 5단어 발음 가이드 요약',
-    storageNote: '🔒 녹음 파일은 브라우저에서만 재생되며 서버에 업로드되지 않습니다.',
+    storageNote:
+      '☁️ 단어별 녹음 파일은 가볍게 압축되어 계정에 저장되며, 제출 후에도 언제든지 다시 들을 수 있습니다.',
+    guestStorageNote:
+      '💡 게스트 모드에서는 브라우저에만 임시 저장됩니다. 계정에 저장하려면 로그인해 주세요!',
   },
 };

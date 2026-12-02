@@ -1,8 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Loader2, X } from 'lucide-react';
-import { AuthScreen } from './components/AuthScreen';
 import { extractResetPasswordParams } from './utils/validation';
-import { AdminDashboard } from './components/AdminDashboard';
 import { confirmAndUnlockChallengeDay } from './components/admin/adminTypes';
 import { buildAdminHash, isAdminUrl, parseAdminRoute } from './utils/adminRoutes';
 import { ResponsiveBackground, PerfmonsterFooter } from './components/LayoutDecor';
@@ -10,11 +8,11 @@ import { appDialog } from './components/AppDialogProvider';
 import { SpeakRightEventsPopup, EventPopupItem } from './components/SpeakRightEventsPopup';
 import { InstallPwaModal } from './components/InstallPwaModal';
 import { playPronunciation } from './utils/audio';
-import { Lang, TRANSLATIONS } from './utils/i18n';
+import { apiFetch } from './utils/apiClient';
+import { useThemeLang } from './contexts/ThemeLangContext';
 import { unsubscribePwaPush } from './utils/pwaPush';
 import {
   EventState,
-  GUEST_MODE_KEY,
   GUEST_PENDING_KEY,
   GUEST_TABS,
   SharedThemeProps,
@@ -23,6 +21,13 @@ import {
   getTabFromHash,
   readGuestPending,
 } from './components/app/appTypes';
+
+const AuthScreen = lazy(() =>
+  import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen })),
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard })),
+);
 import { AppMobileNav, AppTopHeader, PwaUpdateBanner } from './components/app/AppChrome';
 import { QuizPlayView } from './components/quiz/QuizPlayView';
 import { QuizResultView } from './components/quiz/QuizResultView';
@@ -41,36 +46,18 @@ export const App: React.FC = () => {
     return raw ? JSON.parse(raw) : null;
   });
 
-  const [lang, setLang] = useState<Lang>(() => {
-    const saved = localStorage.getItem('sr_lang') as Lang;
-    return saved === 'en' || saved === 'ko' || saved === 'vi' ? saved : 'vi';
-  });
-  const [darkMode, setDarkMode] = useState<boolean>(
-    () => localStorage.getItem('sr_theme_v3') === 'dark'
-  );
-
-  const t = TRANSLATIONS[lang];
-  /** Chọn nhanh chuỗi theo ngôn ngữ đang dùng (VI / EN / KO) */
-  const L = (vi: string, en: string, ko?: string) =>
-    lang === 'en' ? en : lang === 'ko' && ko ? ko : vi;
-
-  useEffect(() => {
-    const root = document.documentElement;
-    if (darkMode) {
-      root.classList.add('dark');
-      root.style.colorScheme = 'dark';
-      localStorage.setItem('sr_theme_v3', 'dark');
-    } else {
-      root.classList.remove('dark');
-      root.style.colorScheme = 'light';
-      localStorage.setItem('sr_theme_v3', 'light');
-    }
-  }, [darkMode]);
-
-  const handleChangeLang = (newLang: Lang) => {
-    setLang(newLang);
-    localStorage.setItem('sr_lang', newLang);
-  };
+  const {
+    lang,
+    darkMode,
+    t,
+    L,
+    cardBg,
+    subCardBg,
+    textPrimary,
+    textSecondary,
+    onChangeLang: handleChangeLang,
+    onToggleDarkMode,
+  } = useThemeLang();
 
   const [activeTab, setActiveTab] = useState<TabType>(() => getTabFromHash());
   const [challenges, setChallenges] = useState<any[]>([]);
@@ -137,9 +124,7 @@ export const App: React.FC = () => {
   const fetchUserDevices = async () => {
     if (!token) return;
     try {
-      const res = await fetch('/api/profile/devices', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await apiFetch('/api/profile/devices', { token });
       if (res.ok) {
         const data = await res.json();
         setUserDevices(data.devices || []);
@@ -160,25 +145,15 @@ export const App: React.FC = () => {
     });
     if (!confirmed) return;
     try {
-      const res = await fetch(`/api/profile/devices/${deviceId}`, {
+      const res = await apiFetch(`/api/profile/devices/${deviceId}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
+        token,
       });
       if (res.ok) fetchUserDevices();
     } catch (e) {
       console.error(e);
     }
   };
-
-  // Hệ thống biến giao diện Sáng / Tối tường minh
-  const cardBg = darkMode
-    ? 'bg-slate-900/60 lg:bg-slate-900/80 border-slate-700/60 text-slate-100 backdrop-blur-[2px] lg:backdrop-blur-sm'
-    : 'bg-white/60 lg:bg-white/80 border-white/70 text-slate-800 backdrop-blur-[2px] lg:backdrop-blur-sm';
-  const subCardBg = darkMode
-    ? 'bg-slate-800/55 lg:bg-slate-800/75 border-slate-700/60 text-slate-100'
-    : 'bg-white/55 lg:bg-slate-50/80 border-white/70 text-slate-800';
-  const textPrimary = darkMode ? 'text-white' : 'text-slate-900';
-  const textSecondary = darkMode ? 'text-slate-300' : 'text-slate-600';
 
   const themeProps: SharedThemeProps = {
     lang,
@@ -197,9 +172,9 @@ export const App: React.FC = () => {
     return h;
   };
 
-  const handleSpeak = (id: string, textToSpeak: string, audioUrl?: string) => {
+  const handleSpeak = (id: string, textToSpeak: string, audioUrl?: string, ttsToken?: string) => {
     setPlayingAudioId(id);
-    playPronunciation(textToSpeak, audioUrl);
+    playPronunciation(textToSpeak, audioUrl, 0.92, ttsToken);
     setTimeout(() => {
       setPlayingAudioId((prev) => (prev === id ? null : prev));
     }, 1000);
@@ -253,7 +228,6 @@ export const App: React.FC = () => {
     todayChallenge,
     eventState,
     eventCountdown,
-    getHeaders,
     handleSpeak,
     onRefreshData: () => fetchAllDataRef.current(),
     setLockedModalDay,
@@ -320,9 +294,9 @@ export const App: React.FC = () => {
       if (!token) {
         setNotifications([]);
         const [todayRes, lbRes, evRes] = await Promise.all([
-          fetch('/api/public/today'),
-          fetch('/api/public/leaderboard'),
-          fetch('/api/events', { cache: 'no-store' }).catch(() => null),
+          apiFetch('/api/public/today'),
+          apiFetch('/api/public/leaderboard'),
+          apiFetch('/api/events', { cache: 'no-store' }).catch(() => null),
         ]);
         if (todayRes.ok) {
           const data = await todayRes.json();
@@ -353,12 +327,12 @@ export const App: React.FC = () => {
       }
 
       const [chalRes, lbRes, profRes, notifRes, evRes, eventStatusRes] = await Promise.all([
-        fetch('/api/challenges', { headers: getHeaders() }),
-        fetch('/api/leaderboard', { headers: getHeaders() }),
-        fetch('/api/profile/me', { headers: getHeaders() }),
-        fetch('/api/notifications', { headers: getHeaders(false) }).catch(() => null),
-        fetch('/api/events', { headers: getHeaders(false), cache: 'no-store' }).catch(() => null),
-        fetch('/api/event-status', { cache: 'no-store' }).catch(() => null),
+        apiFetch('/api/challenges', { token }),
+        apiFetch('/api/leaderboard', { token }),
+        apiFetch('/api/profile/me', { token }),
+        apiFetch('/api/notifications', { token }).catch(() => null),
+        apiFetch('/api/events', { token, cache: 'no-store' }).catch(() => null),
+        apiFetch('/api/event-status', { cache: 'no-store' }).catch(() => null),
       ]);
 
       if (chalRes.status === 401) {
@@ -405,8 +379,8 @@ export const App: React.FC = () => {
 
       if (quiz.quizResult && !quiz.quizResult.resultsRevealed) {
         try {
-          const rRes = await fetch(`/api/challenges/${quiz.quizResult.dayNumber}/result`, {
-            headers: getHeaders(true),
+          const rRes = await apiFetch(`/api/challenges/${quiz.quizResult.dayNumber}/result`, {
+            token,
           });
           if (rRes.ok) {
             const rData = await rRes.json();
@@ -446,7 +420,6 @@ export const App: React.FC = () => {
   const handleAuthSuccess = async (newToken: string, newUser: any) => {
     localStorage.setItem('sr_token', newToken);
     localStorage.setItem('sr_user', JSON.stringify(newUser));
-    sessionStorage.removeItem(GUEST_MODE_KEY);
     setToken(newToken);
     setUser(newUser);
     setAuthView(null);
@@ -454,16 +427,14 @@ export const App: React.FC = () => {
     const pending = readGuestPending();
     if (pending) {
       try {
-        const res = await fetch(`/api/challenges/${pending.dayNumber}/submit`, {
+        const res = await apiFetch(`/api/challenges/${pending.dayNumber}/submit`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${newToken}`,
-          },
+          token: newToken,
           body: JSON.stringify({
             answers: pending.answers,
             clientTimeMs: pending.clientTimeMs,
             q11Pronunciation: pending.q11Pronunciation,
+            guestSubmissionToken: pending.guestSubmissionToken,
           }),
         });
         if (res.ok) {
@@ -492,7 +463,6 @@ export const App: React.FC = () => {
     void unsubscribePwaPush(token);
     localStorage.removeItem('sr_token');
     localStorage.removeItem('sr_user');
-    sessionStorage.removeItem(GUEST_MODE_KEY);
     setToken(null);
     setUser(null);
     setNotifications([]);
@@ -522,9 +492,9 @@ export const App: React.FC = () => {
       return;
     }
 
-    await fetch(`/api/admin/challenges/${dayNumber}/unlock`, {
+    await apiFetch(`/api/admin/challenges/${dayNumber}/unlock`, {
       method: 'PUT',
-      headers: getHeaders(true),
+      token,
       body: JSON.stringify({ unlockNow: false }),
     });
     setLockedModalDay(null);
@@ -557,37 +527,45 @@ export const App: React.FC = () => {
     return (
       <>
         <PwaUpdateBanner visible={pwaUpdateReady} L={L} />
-        <AuthScreen
-          onAuthSuccess={handleAuthSuccess}
-          lang={lang}
-          onChangeLang={handleChangeLang}
-          darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode(!darkMode)}
-          initialMode={authView.mode}
-          initialEmail={authView.initialEmail}
-          initialToken={authView.initialToken}
-          guestNotice={authView.notice}
-          totalDays={
-            typeof eventState.totalDays === 'number'
-              ? eventState.totalDays
-              : challenges.length > 1
-              ? challenges.length
-              : 0
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex items-center justify-center p-6">
+              <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
+            </div>
           }
-          onClose={() => {
-            setAuthView(null);
-            if (
-              typeof window !== 'undefined' &&
-              (window.location.hash.includes('resetToken') || window.location.search.includes('resetToken'))
-            ) {
-              window.history.replaceState({}, document.title, window.location.pathname + '#home');
+        >
+          <AuthScreen
+            onAuthSuccess={handleAuthSuccess}
+            lang={lang}
+            onChangeLang={handleChangeLang}
+            darkMode={darkMode}
+            onToggleDarkMode={onToggleDarkMode}
+            initialMode={authView.mode}
+            initialEmail={authView.initialEmail}
+            initialToken={authView.initialToken}
+            guestNotice={authView.notice}
+            totalDays={
+              typeof eventState.totalDays === 'number'
+                ? eventState.totalDays
+                : challenges.length > 1
+                ? challenges.length
+                : 0
             }
-          }}
-          onGuestMode={(target) => {
-            setAuthView(null);
-            navigateToTab(target);
-          }}
-        />
+            onClose={() => {
+              setAuthView(null);
+              if (
+                typeof window !== 'undefined' &&
+                (window.location.hash.includes('resetToken') || window.location.search.includes('resetToken'))
+              ) {
+                window.history.replaceState({}, document.title, window.location.pathname + '#home');
+              }
+            }}
+            onGuestMode={(target) => {
+              setAuthView(null);
+              navigateToTab(target);
+            }}
+          />
+        </Suspense>
       </>
     );
   }
@@ -596,26 +574,34 @@ export const App: React.FC = () => {
     return (
       <div className={`min-h-screen relative transition-colors ${darkMode ? 'text-slate-100' : 'text-slate-800'}`}>
         <PwaUpdateBanner visible={pwaUpdateReady} L={L} />
-        <AdminDashboard
-          token={token!}
-          challenges={challenges}
-          onRefreshGlobal={fetchAllData}
-          onEventsChange={(updatedEvents) => {
-            setPopupEvents(updatedEvents);
-            setEventsLoaded(true);
-          }}
-          onExportCsv={handleExportLeaderboardCsv}
-          lang={lang}
-          darkMode={darkMode}
-          user={user}
-          onBackToUserMode={() => {
-            fetchAllData();
-            navigateToTab('home');
-          }}
-          onToggleDarkMode={() => setDarkMode(!darkMode)}
-          onChangeLang={handleChangeLang}
-          onLogout={handleLogout}
-        />
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex items-center justify-center p-6">
+              <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
+            </div>
+          }
+        >
+          <AdminDashboard
+            token={token!}
+            challenges={challenges}
+            onRefreshGlobal={fetchAllData}
+            onEventsChange={(updatedEvents) => {
+              setPopupEvents(updatedEvents);
+              setEventsLoaded(true);
+            }}
+            onExportCsv={handleExportLeaderboardCsv}
+            lang={lang}
+            darkMode={darkMode}
+            user={user}
+            onBackToUserMode={() => {
+              fetchAllData();
+              navigateToTab('home');
+            }}
+            onToggleDarkMode={onToggleDarkMode}
+            onChangeLang={handleChangeLang}
+            onLogout={handleLogout}
+          />
+        </Suspense>
       </div>
     );
   }
@@ -662,7 +648,7 @@ export const App: React.FC = () => {
           if (nextState) markAllNotifsAsRead();
         }}
         onChangeLang={handleChangeLang}
-        onToggleDarkMode={() => setDarkMode(!darkMode)}
+        onToggleDarkMode={onToggleDarkMode}
         onOpenLogin={() => setAuthView({ mode: 'login' })}
         onLogout={handleLogout}
       />
@@ -724,7 +710,7 @@ export const App: React.FC = () => {
             activeQuiz={quiz.activeQuiz}
             setActiveQuiz={quiz.setActiveQuiz}
             token={token}
-            getHeaders={getHeaders}
+            isAdmin={user?.role === 'ADMIN'}
             autoNextOnSelect={quiz.autoNextOnSelect}
             setAutoNextOnSelect={quiz.setAutoNextOnSelect}
             gracePeriodNotice={quiz.gracePeriodNotice}

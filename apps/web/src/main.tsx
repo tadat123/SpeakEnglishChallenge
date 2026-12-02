@@ -2,10 +2,11 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { AppDialogProvider } from './components/AppDialogProvider';
-import { installClientApiFallback } from './utils/clientApiFallback';
+import { cleanupLegacyClientStorage } from './utils/apiClient';
+import { ThemeLangProvider } from './contexts/ThemeLangContext';
 import './index.css';
 
-installClientApiFallback();
+cleanupLegacyClientStorage();
 
 // Tự động tải lại trang khi có phiên bản mới làm thay đổi hash file JavaScript của Vite
 window.addEventListener('vite:preloadError', () => {
@@ -15,8 +16,10 @@ window.addEventListener('vite:preloadError', () => {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <AppDialogProvider>
-      <App />
-    </AppDialogProvider>
+    <ThemeLangProvider>
+      <AppDialogProvider>
+        <App />
+      </AppDialogProvider>
+    </ThemeLangProvider>
   </React.StrictMode>
 );

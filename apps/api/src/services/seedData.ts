@@ -1,133 +1,7 @@
-export type QuestionType =
-  | 'CHOOSE_AUDIO'      // Chọn audio phát âm đúng (3 phương án A/B/C)
-  | 'TRUE_FALSE'        // Nghe audio câu hỏi và xác định nhận định True / False (2 phương án)
-  | 'LISTEN_AND_CHOOSE' // Nghe audio câu hỏi và chọn từ đúng (3 phương án A/B/C)
-  | 'VOCAB_MEANING'     // Nghĩa của từ / từ viết tắt (3 phương án A/B/C)
-  | 'FILL_IN_THE_BLANK'; // Điền từ vựng theo phiên âm & nghĩa
-
-export interface QuestionOption {
-  id: 'A' | 'B' | 'C' | 'D';
-  text: string;
-  spokenText?: string;     // Phát âm mẫu (Web Speech fallback khi chưa upload file MP3)
-  hasOptionAudio?: boolean; // Có hiển thị nút Loa ở đáp án hay không
-  audioUrl?: string;       // Link file MP3 khi Admin tải lên
-}
-
-export interface QuestionItem {
-  id: string;
-  challengeId: number;
-  orderIndex: number;
-  questionType: QuestionType;
-  categoryLabel: string;
-  promptText: string;
-  statementText?: string;  // Dành cho câu True/False hoặc Phiên âm & nghĩa của câu Điền từ
-  targetWord: string;      // Từ/cụm từ phát âm của câu hỏi hoặc Từ cần điền
-  hasPromptAudio: boolean; // Câu hỏi có nút Loa lớn ở đề bài hay không
-  audioNote: string;       // Ghi chú chuẩn bị file audio cho Admin
-  promptAudioUrl?: string; // Link CDN / Upload file MP3 của câu hỏi
-  promptVideoUrl?: string; // Link Video MP4 / YouTube tình huống hội thoại của câu hỏi
-  options: QuestionOption[];
-  correctOptionId: 'A' | 'B' | 'C' | 'D' | string;
-  explanation: string;
-  points: number;
-}
-
-export interface WorkplaceWordItem {
-  id: number;
-  word: string;
-  spokenText: string;
-  ipa: string;
-  syllables?: string;
-  meaningVi: string;
-  meaningEn: string;
-  meaningKo: string;
-  tipVi: string;
-  tipEn: string;
-  tipKo: string;
-  tip?: string;
-  imageUrl?: string;
-}
-
-export const DEFAULT_Q11_5_WORDS: WorkplaceWordItem[] = [
-  {
-    id: 1,
-    word: 'Approval',
-    spokenText: 'Approval',
-    ipa: '/əˈpruːvəl/',
-    syllables: 'ơ · PRUː · vồ',
-    meaningVi: 'Sự phê duyệt',
-    meaningEn: 'Official permission',
-    meaningKo: '승인 / 결재',
-    tipVi: 'Cách đọc: ơ - PRUː - vồ. Nhấn trọng âm ở âm tiết thứ 2 (-proo-), âm đầu đọc nhẹ là /ə/, cong lưỡi nhẹ ở âm cuối /l/.',
-    tipEn: 'Read as: uh - PROO - vuhl. Stress the 2nd syllable (-proo-), start with a soft schwa /ə/, and finish with a clear dark /l/.',
-    tipKo: '두 번째 음절(-proo-)에 강세를 두고 첫 음은 약한 /ə/로 발음하세요.',
-  },
-  {
-    id: 2,
-    word: 'Equipment',
-    spokenText: 'Equipment',
-    ipa: '/ɪˈkwɪpmənt/',
-    syllables: 'ì · QUÍP · mừn(t)',
-    meaningVi: 'Trang thiết bị',
-    meaningEn: 'Tools & machinery',
-    meaningKo: '장비 / 설비',
-    tipVi: 'Cách đọc: ì - QUÍP - mừn(t). Trọng âm rơi vào -quip- (/ˈkwɪp/), khép môi nhẹ ở âm /p/ trước khi đọc -ment và bật nhẹ âm cuối /t/.',
-    tipEn: 'Read as: ih - KWIP - muhnt. Stress the 2nd syllable (-quip-), keep /p/ crisp, and pronounce final /t/.',
-    tipKo: '두 번째 음절(-quip-)에 강세를 두고 끝소리 /t/를 가볍게 발음하세요.',
-  },
-  {
-    id: 3,
-    word: 'Measurement',
-    spokenText: 'Measurement',
-    ipa: '/ˈmeʒərmənt/',
-    syllables: 'ME · giơ · mừn(t)',
-    meaningVi: 'Sự đo lường',
-    meaningEn: 'Act of measuring',
-    meaningKo: '측정 / 계측',
-    tipVi: 'Cách đọc: ME - giơ - mừn(t). Nhấn âm đầu /ˈmeʒ/, chú ý phụ âm giữa là /ʒ/ (giống chữ "s" trong "vision"), không đọc thành /s/.',
-    tipEn: 'Read as: MEZH - uhr - muhnt. Stress the 1st syllable /ˈmeʒ/, using the voiced /ʒ/ sound (like in "vision").',
-    tipKo: '첫 음절 /ˈmeʒ/에 강세를 두고 중간의 /ʒ/ 발음에 유의하세요.',
-  },
-  {
-    id: 4,
-    word: 'Development',
-    spokenText: 'Development',
-    ipa: '/dɪˈveləpmənt/',
-    syllables: 'đì · VE · lợp · mừn(t)',
-    meaningVi: 'Sự phát triển (R&D)',
-    meaningEn: 'Growth & advancement',
-    meaningKo: '개발 / 발전',
-    tipVi: 'Cách đọc: đì - VE - lợp - mừn(t). Nhấn trọng âm vào âm tiết thứ 2 (-vel-), không nhấn vào âm đầu de- hoặc âm thứ 3 -op-.',
-    tipEn: 'Read as: dih - VEL - uhp - muhnt. Put primary stress on the 2nd syllable (-vel-), reducing -op- to /əp/.',
-    tipKo: '두 번째 음절(-vel-)에 강세를 두어 발음하세요.',
-  },
-  {
-    id: 5,
-    word: 'Yield rate',
-    spokenText: 'Yield rate',
-    ipa: '/jiːld reɪt/',
-    syllables: 'DIU(đ) · RÂY(t)',
-    meaningVi: 'Tỷ lệ đạt chuẩn',
-    meaningEn: 'Good product ratio',
-    meaningKo: '수율 / 양품률',
-    tipVi: 'Cách đọc: DIU(đ) - RÂY(t). Từ "Yield" bắt đầu bằng âm /j/ (như "yes") kéo dài /iː/, kết thúc có /ld/; "rate" nguyên âm đôi /eɪ/.',
-    tipEn: 'Read as: YEELD - rayt. Start "Yield" with a smooth /j/ (not /dʒ/), hold /iː/, and finish "rate" with /eɪt/.',
-    tipKo: '"Yield"는 /j/로 시작하여 /iːld/로 발음하고 "rate"는 /reɪt/로 발음하세요.',
-  },
-];
-
-export interface DailyChallengeItem {
-  id: number;
-  dayNumber: number;
-  title: string;
-  dateLabel: string;
-  unlockDate: string;
-  isPublished: boolean;
-  questions: QuestionItem[];
-  q11Words?: WorkplaceWordItem[];
-  forceLockedAt?: number | null;
-  forceRevealed?: boolean;
-}
+import type {
+  DailyChallengeItem,
+  QuestionItem,
+} from '@speak-right/shared';
 
 export const OFFICIAL_10_QUESTIONS: Omit<QuestionItem, 'id' | 'challengeId' | 'orderIndex'>[] = [
   // CÂU 1 (Multiple Choice 3 options)
@@ -142,19 +16,19 @@ export const OFFICIAL_10_QUESTIONS: Omit<QuestionItem, 'id' | 'challengeId' | 'o
       {
         id: 'A',
         text: 'Audio A',
-        spokenText: 'approval', // Chuẩn /əˈpruːvəl/
+        spokenText: 'approval',
         hasOptionAudio: true,
       },
       {
         id: 'B',
         text: 'Audio B',
-        spokenText: 'ap prooval', // Lỗi phát âm /ˈæpruːvəl/
+        spokenText: 'ap prooval',
         hasOptionAudio: true,
       },
       {
         id: 'C',
         text: 'Audio C',
-        spokenText: 'uh proval', // Lỗi phát âm /əˈprɒvəl/
+        spokenText: 'uh proval',
         hasOptionAudio: true,
       },
     ],
@@ -170,7 +44,7 @@ export const OFFICIAL_10_QUESTIONS: Omit<QuestionItem, 'id' | 'challengeId' | 'o
     categoryLabel: 'True / False – Nghe và xác định nhận định',
     promptText: 'Nghe đoạn âm thanh và xác định nhận định bên dưới là Đúng (True) hay Sai (False):',
     statementText: 'Nhận định: “Audio vừa nghe là DOE.”',
-    targetWord: 'M. E. G.', // Đọc lần lượt tên các chữ cái M – E – G rõ ràng
+    targetWord: 'M. E. G.',
     hasPromptAudio: true,
     audioNote: 'Audio cần chèn: đọc tên các chữ cái M – E – G rõ ràng.',
     options: [
@@ -232,19 +106,19 @@ export const OFFICIAL_10_QUESTIONS: Omit<QuestionItem, 'id' | 'challengeId' | 'o
       {
         id: 'A',
         text: 'Audio A',
-        spokenText: 'equipment', // Chuẩn /ɪˈkwɪpmənt/
+        spokenText: 'equipment',
         hasOptionAudio: true,
       },
       {
         id: 'B',
         text: 'Audio B',
-        spokenText: 'eck wipment', // Lỗi phát âm /ˈekwɪpmənt/
+        spokenText: 'eck wipment',
         hasOptionAudio: true,
       },
       {
         id: 'C',
         text: 'Audio C',
-        spokenText: 'equibment', // Lỗi phát âm /ɪˈkwɪbmənt/
+        spokenText: 'equibment',
         hasOptionAudio: true,
       },
     ],
@@ -327,7 +201,7 @@ export const OFFICIAL_10_QUESTIONS: Omit<QuestionItem, 'id' | 'challengeId' | 'o
     points: 10,
   },
 
-  // CÂU 10 (Dạng điền từ theo phiên âm & nghĩa - Yêu cầu mới của người dùng)
+  // CÂU 10 (Dạng điền từ theo phiên âm & nghĩa)
   {
     questionType: 'FILL_IN_THE_BLANK',
     categoryLabel: 'Điền từ vựng – Nhập từ theo phiên âm & nghĩa',
@@ -343,21 +217,19 @@ export const OFFICIAL_10_QUESTIONS: Omit<QuestionItem, 'id' | 'challengeId' | 'o
   },
 ];
 
-export function generateChallengeDays(totalDays = 21, _baseDateMs?: number): DailyChallengeItem[] {
+export function generateChallengeDays(totalDays = 21): DailyChallengeItem[] {
   const days: DailyChallengeItem[] = [];
   const totalCount = Math.min(90, Math.max(1, Math.round(Number(totalDays) || 21)));
   const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
 
   for (let day = 1; day <= totalCount; day++) {
     const questions: QuestionItem[] = [];
-
     days.push({
       id: day,
       dayNumber: day,
       title: `Day ${day}`,
       dateLabel: '',
       unlockDate: farFutureIso,
-      // Mặc định khi khởi tạo mới: KHÓA toàn bộ ngày, chỉ mở khi Admin bấm "Start Challenge" hoặc mở khóa ngày
       isPublished: false,
       forceLockedAt: null,
       forceRevealed: false,
@@ -368,9 +240,3 @@ export function generateChallengeDays(totalDays = 21, _baseDateMs?: number): Dai
 
   return days;
 }
-
-export function generate21DaysChallenges(baseDateMs?: number): DailyChallengeItem[] {
-  return generateChallengeDays(21, baseDateMs);
-}
-
-export const generate30DaysChallenges = (baseDateMs?: number) => generateChallengeDays(30, baseDateMs);

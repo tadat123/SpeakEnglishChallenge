@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import confetti from 'canvas-confetti';
 import { appDialog } from '../components/AppDialogProvider';
+import { apiFetch } from '../utils/apiClient';
 import {
   ActiveQuizState,
   EventState,
@@ -8,7 +9,6 @@ import {
   GuestPendingSubmission,
   Q11SubmissionData,
   getNextMidnightMs,
-  gradeGuestQuiz,
 } from '../components/app/appTypes';
 
 interface UseQuizSessionParams {
@@ -19,8 +19,7 @@ interface UseQuizSessionParams {
   todayChallenge: any;
   eventState: EventState;
   eventCountdown: string;
-  getHeaders: (withJson?: boolean) => Record<string, string>;
-  handleSpeak: (id: string, textToSpeak: string, audioUrl?: string) => void;
+  handleSpeak: (id: string, textToSpeak: string, audioUrl?: string, ttsToken?: string) => void;
   onRefreshData: () => void | Promise<void>;
   setLockedModalDay: (day: any | null) => void;
   setLoginPromptMsg: (msg: string | null) => void;
@@ -36,7 +35,6 @@ export function useQuizSession({
   todayChallenge,
   eventState,
   eventCountdown,
-  getHeaders,
   handleSpeak,
   onRefreshData,
   setLockedModalDay,
@@ -103,8 +101,8 @@ export function useQuizSession({
     const lockCheckTimer = setInterval(async () => {
       if (!token) return;
       try {
-        const res = await fetch(`/api/challenges/${activeQuiz.dayNumber}/session-status`, {
-          headers: getHeaders(),
+        const res = await apiFetch(`/api/challenges/${activeQuiz.dayNumber}/session-status`, {
+          token,
         });
         if (!res.ok) return;
         const statusData = await res.json();
@@ -149,9 +147,9 @@ export function useQuizSession({
 
     if (token && (activeQuiz.elapsedSeconds % 3 === 0 || activeQuiz.currentIndex >= 0)) {
       const syncTimeout = setTimeout(() => {
-        fetch(`/api/challenges/${activeQuiz.dayNumber}/sync-progress`, {
+        apiFetch(`/api/challenges/${activeQuiz.dayNumber}/sync-progress`, {
           method: 'POST',
-          headers: getHeaders(true),
+          token,
           body: JSON.stringify({
             currentIndex: activeQuiz.currentIndex,
             answers: activeQuiz.answers,
@@ -192,7 +190,7 @@ export function useQuizSession({
     if ((h.startsWith('result/') || h.startsWith('review/')) && !quizResult) {
       const dayNum = parseInt(h.split('/')[1], 10);
       if (dayNum) {
-        fetch(`/api/challenges/${dayNum}/result`, { headers: getHeaders(true) })
+        apiFetch(`/api/challenges/${dayNum}/result`, { token })
           .then((res) => (res.ok ? res.json() : null))
           .then((data) => {
             if (data) {
@@ -233,8 +231,8 @@ export function useQuizSession({
     if (dayItem.status === 'COMPLETED' && token) {
       setStartingDay(dayItem.dayNumber);
       try {
-        const res = await fetch(`/api/challenges/${dayItem.dayNumber}/result`, {
-          headers: getHeaders(true),
+        const res = await apiFetch(`/api/challenges/${dayItem.dayNumber}/result`, {
+          token,
         });
         if (res.ok) {
           const resultData = await res.json();
@@ -268,9 +266,8 @@ export function useQuizSession({
 
         const guestId = localStorage.getItem('sr_guest_id') || `g-${Date.now()}`;
         localStorage.setItem('sr_guest_id', guestId);
-        const res = await fetch(`/api/public/challenges/${dayItem.dayNumber}/start`, {
+        const res = await apiFetch(`/api/public/challenges/${dayItem.dayNumber}/start`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ guestId }),
         });
         const data = await res.json();
@@ -309,15 +306,24 @@ export function useQuizSession({
         window.scrollTo({ top: 0, behavior: 'smooth' });
 
         const currentQ = questionsToUse?.[restoredIdx];
-        if (currentQ?.hasPromptAudio && currentQ?.targetWord) {
-          setTimeout(() => handleSpeak(`prompt-${currentQ.id}`, currentQ.targetWord), 350);
+        if (currentQ?.hasPromptAudio && (currentQ?.targetWord || currentQ?.promptAudioUrl || currentQ?.promptTtsToken)) {
+          setTimeout(
+            () =>
+              handleSpeak(
+                `prompt-${currentQ.id}`,
+                currentQ.targetWord || '',
+                currentQ.promptAudioUrl,
+                currentQ.promptTtsToken,
+              ),
+            350,
+          );
         }
         return;
       }
 
-      const res = await fetch(`/api/challenges/${dayItem.dayNumber}/start`, {
+      const res = await apiFetch(`/api/challenges/${dayItem.dayNumber}/start`, {
         method: 'POST',
-        headers: getHeaders(true),
+        token,
         body: JSON.stringify({}),
       });
       const data = await res.json();
@@ -363,8 +369,17 @@ export function useQuizSession({
       window.scrollTo({ top: 0, behavior: 'smooth' });
 
       const currentQ = data.questions?.[restoredIdx];
-      if (currentQ?.hasPromptAudio && currentQ?.targetWord) {
-        setTimeout(() => handleSpeak(`prompt-${currentQ.id}`, currentQ.targetWord), 350);
+      if (currentQ?.hasPromptAudio && (currentQ?.targetWord || currentQ?.promptAudioUrl || currentQ?.promptTtsToken)) {
+        setTimeout(
+          () =>
+            handleSpeak(
+              `prompt-${currentQ.id}`,
+              currentQ.targetWord || '',
+              currentQ.promptAudioUrl,
+              currentQ.promptTtsToken,
+            ),
+          350,
+        );
       }
     } catch (err: any) {
       await appDialog.alert({
@@ -399,17 +414,26 @@ export function useQuizSession({
             return prev;
           }
           if (isEnteringQ11 && token) {
-            fetch(`/api/challenges/${prev.dayNumber}/finish-q10`, {
+            apiFetch(`/api/challenges/${prev.dayNumber}/finish-q10`, {
               method: 'POST',
-              headers: getHeaders(true),
+              token,
               body: JSON.stringify({
                 elapsedSeconds: prev.q10ElapsedSeconds ?? prev.elapsedSeconds,
               }),
             }).catch(() => {});
           }
           const nextQ = prev.questions[nextIdx];
-          if (nextQ?.hasPromptAudio && nextQ?.targetWord) {
-            setTimeout(() => handleSpeak(`prompt-${nextQ.id}`, nextQ.targetWord), 250);
+          if (nextQ?.hasPromptAudio && (nextQ?.targetWord || nextQ?.promptAudioUrl || nextQ?.promptTtsToken)) {
+            setTimeout(
+              () =>
+                handleSpeak(
+                  `prompt-${nextQ.id}`,
+                  nextQ.targetWord || '',
+                  nextQ.promptAudioUrl,
+                  nextQ.promptTtsToken,
+                ),
+              250,
+            );
           }
           return {
             ...prev,
@@ -434,19 +458,32 @@ export function useQuizSession({
       const clientTimeMs = Math.max(1, completionSeconds) * 1000;
 
       if (isGuest) {
-        const questionsToGrade = activeQuiz.questions;
-        const { score, totalPoints, correctCount, wrongCount, detailedReview } = gradeGuestQuiz(
-          questionsToGrade,
-          activeQuiz.answers
+        const guestId = localStorage.getItem('sr_guest_id') || undefined;
+        const guestRes = await apiFetch(
+          `/api/public/challenges/${activeQuiz.dayNumber}/submit-guest`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              guestId,
+              answers: activeQuiz.answers,
+              clientTimeMs,
+              q11Pronunciation: q11Data,
+            }),
+          },
         );
+        const guestData = await guestRes.json();
+        if (!guestRes.ok) {
+          throw new Error(guestData.message || 'Lỗi nộp bài khách');
+        }
 
         const pending: GuestPendingSubmission = {
           dayNumber: activeQuiz.dayNumber,
           title: activeQuiz.title,
           dateLabel: activeQuiz.dateLabel,
-          answers: activeQuiz.answers as Record<string, 'A' | 'B' | 'C' | 'D'>,
-          clientTimeMs,
+          answers: activeQuiz.answers as Record<string, string>,
+          clientTimeMs: guestData.timeSpentMs ?? clientTimeMs,
           q11Pronunciation: q11Data,
+          guestSubmissionToken: guestData.guestSubmissionToken,
           expiresAt: getNextMidnightMs(),
         };
         localStorage.setItem(GUEST_PENDING_KEY, JSON.stringify(pending));
@@ -456,23 +493,23 @@ export function useQuizSession({
         setGracePeriodNotice(null);
         setGuestSubmittedDay({
           dayNumber: activeQuiz.dayNumber,
-          score,
-          totalPoints,
-          correctCount,
-          wrongCount,
+          score: guestData.score ?? null,
+          totalPoints: guestData.totalPoints ?? 100,
+          correctCount: guestData.correctCount ?? null,
+          wrongCount: guestData.wrongCount ?? null,
         });
 
         setQuizResult({
           dayNumber: activeQuiz.dayNumber,
-          score,
-          totalPoints,
-          correctCount,
-          wrongCount,
-          timeSpentMs: clientTimeMs,
+          score: guestData.score ?? null,
+          totalPoints: guestData.totalPoints ?? 100,
+          correctCount: guestData.correctCount ?? null,
+          wrongCount: guestData.wrongCount ?? null,
+          timeSpentMs: guestData.timeSpentMs ?? clientTimeMs,
           isGuest: true,
-          resultsRevealed: false,
-          endsAt: new Date(getNextMidnightMs()).toISOString(),
-          detailedReview,
+          resultsRevealed: Boolean(guestData.resultsRevealed),
+          endsAt: guestData.endsAt || new Date(getNextMidnightMs()).toISOString(),
+          detailedReview: guestData.detailedReview,
           q11Pronunciation: q11Data,
         });
 
@@ -486,11 +523,11 @@ export function useQuizSession({
         return;
       }
 
-      const res = await fetch(`/api/challenges/${activeQuiz.dayNumber}/submit`, {
+      const res = await apiFetch(`/api/challenges/${activeQuiz.dayNumber}/submit`, {
         method: 'POST',
-        headers: getHeaders(true),
+        token,
         body: JSON.stringify({
-          answers: activeQuiz.answers as Record<string, 'A' | 'B' | 'C' | 'D'>,
+          answers: activeQuiz.answers as Record<string, string>,
           clientTimeMs,
           q11Pronunciation: q11Data,
         }),
@@ -512,7 +549,7 @@ export function useQuizSession({
       setGracePeriodNotice(null);
       setQuizResult({
         ...data,
-        q11Pronunciation: q11Data,
+        q11Pronunciation: data.q11Pronunciation || q11Data,
       });
       window.location.hash = `#result/${data.dayNumber}`;
       window.scrollTo({ top: 0, behavior: 'smooth' });

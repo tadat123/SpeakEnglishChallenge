@@ -8,12 +8,9 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { Lang } from '../../utils/i18n';
+import type { Lang, WorkplaceWordItem } from '@speak-right/shared';
 import { playPronunciation } from '../../utils/audio';
-import {
-  AutoPronunciationGraphic,
-  WorkplaceWordItem,
-} from '../PronunciationChallengeQ11';
+import { AutoPronunciationGraphic } from '../q11/AutoPronunciationGraphic';
 import { ADMIN_I18N } from './adminTypes';
 
 interface AdminDayQuestionsSectionProps {
@@ -355,14 +352,21 @@ export const AdminDayQuestionsSection: React.FC<AdminDayQuestionsSectionProps> =
               >
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-1">
-                    <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-300">
-                      Từ #{idx + 1}
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-300">
+                        Từ #{idx + 1}
+                      </span>
+                      {item.audioUrl && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-900/60 dark:text-sky-300">
+                          🎵 MP3
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
-                      onClick={() => playPronunciation(item.spokenText || item.word)}
+                      onClick={() => playPronunciation(item.spokenText || item.word, item.audioUrl)}
                       className="p-1 rounded text-blue-500 hover:bg-blue-50 dark:hover:bg-slate-800"
-                      title="Nghe phát âm"
+                      title={item.audioUrl ? 'Nghe file audio mẫu' : 'Nghe phát âm'}
                     >
                       <Volume2 className="w-3.5 h-3.5" />
                     </button>
@@ -380,7 +384,7 @@ export const AdminDayQuestionsSection: React.FC<AdminDayQuestionsSectionProps> =
                       item={item}
                       darkMode={darkMode}
                       compact
-                      onListen={() => playPronunciation(item.spokenText || item.word)}
+                      onListen={() => playPronunciation(item.spokenText || item.word, item.audioUrl)}
                     />
                   </div>
                 </div>

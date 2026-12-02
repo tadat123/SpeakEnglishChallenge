@@ -4,16 +4,22 @@
   "version": "1.0.0",
   "description": "SPEAK RIGHT DAILY CHALLENGE 2026 - Mobile-First PWA & High-Concurrency Platform",
   "workspaces": [
+    "packages/shared",
     "apps/api",
     "apps/web"
   ],
   "scripts": {
-    "dev:api": "npm --prefix apps/api run dev",
-    "dev:web": "npm --prefix apps/web run dev",
-    "build:api": "npm --prefix apps/api run build",
-    "build:web": "npm --prefix apps/web run build",
+    "build:shared": "npm --prefix packages/shared run build",
+    "dev:api": "npm run build:shared && npm --prefix apps/api run dev",
+    "dev:web": "npm run build:shared && npm --prefix apps/web run dev",
+    "build:api": "npm run build:shared && npm --prefix apps/api run build",
+    "build:web": "npm run build:shared && npm --prefix apps/web run build",
+    "build": "npm run build:shared && npm run build:api && npm run build:web",
     "db:push": "npm --prefix apps/api run db:push",
     "db:seed": "npm --prefix apps/api run db:seed",
     "db:reset-fresh": "npm --prefix apps/api run db:reset-fresh"
+  },
+  "dependencies": {
+    "speak-right-2026": "file:"
   }
 }

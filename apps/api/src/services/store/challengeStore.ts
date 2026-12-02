@@ -1,18 +1,25 @@
 import crypto from 'crypto';
 import {
+  getChallengeDayEndIso,
+  getVietnamDateAndHour,
+  normalizeBulkCorrectOption,
+  normalizeBulkQuestionType,
+  vnMidnightUtcMs,
+} from '@speak-right/shared';
+import type {
   DailyChallengeItem,
   QuestionItem,
   QuestionOption,
-  QuestionType,
   WorkplaceWordItem,
-  generateChallengeDays,
-} from '../seedData.js';
+} from '@speak-right/shared';
+import { generateChallengeDays } from '../seedData.js';
+import { redisService } from '../redisClient.js';
 import {
   BulkImportQuestionRow,
   ChallengeEventState,
   StoreContext,
 } from './storeTypes.js';
-import { syncBulkQuestionsToPostgresAsync } from './postgresSync.js';
+import { syncChallengeDaysToPostgresAsync } from './postgresSync.js';
 
 export function isDayUnlocked(ctx: StoreContext, challenge: DailyChallengeItem): boolean {
   if (!challenge.isPublished) return false;
@@ -22,15 +29,7 @@ export function isDayUnlocked(ctx: StoreContext, challenge: DailyChallengeItem):
 }
 
 export function getDayEndDate(challenge: DailyChallengeItem): string {
-  if (challenge.dateLabel && /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(challenge.dateLabel.trim())) {
-    const [dd, mm, yyyy] = challenge.dateLabel.trim().split('/').map(Number);
-    const endMs = Date.UTC(yyyy, mm - 1, dd, 17, 0, 0, 0);
-    return new Date(endMs).toISOString();
-  }
-  const unlockMs = new Date(challenge.unlockDate).getTime();
-  const d = new Date(unlockMs + 7 * 3600 * 1000);
-  const nextVnMidnightUtc = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 17, 0, 0, 0);
-  return new Date(nextVnMidnightUtc).toISOString();
+  return getChallengeDayEndIso(challenge.dateLabel, challenge.unlockDate);
 }
 
 export function isDayPassedDeadline(challenge: DailyChallengeItem): boolean {
@@ -110,7 +109,6 @@ export function prepareOptionsForQuiz(
 }
 
 export function getChallengeEventState(ctx: StoreContext): ChallengeEventState {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   const sorted = [...data.challenges].sort((a, b) => a.dayNumber - b.dayNumber);
   const totalDays = sorted.length;
@@ -171,11 +169,7 @@ export function getChallengeEventState(ctx: StoreContext): ChallengeEventState {
 
 export function getTodayChallenge(ctx: StoreContext): DailyChallengeItem | undefined {
   const data = ctx.getData();
-  const nowVn = new Date(Date.now() + 7 * 3600 * 1000);
-  const dd = String(nowVn.getUTCDate()).padStart(2, '0');
-  const mm = String(nowVn.getUTCMonth() + 1).padStart(2, '0');
-  const yyyy = nowVn.getUTCFullYear();
-  const todayVnDateLabel = `${dd}/${mm}/${yyyy}`;
+  const todayVnDateLabel = getVietnamDateAndHour().dateLabel;
 
   const matchByDate = data.challenges.find(
     (c) => c.dateLabel?.trim() === todayVnDateLabel && isDayUnlocked(ctx, c)
@@ -218,7 +212,7 @@ export function buildGuestQuestions(
   }));
 }
 
-export function updateChallengeDay(
+export async function updateChallengeDay(
   ctx: StoreContext,
   dayNumber: number,
   payload: {
@@ -229,19 +223,21 @@ export function updateChallengeDay(
     forceRevealed?: boolean;
   }
 ) {
-  ctx.reloadIfChanged();
   const challenge = ctx.getData().challenges.find((c) => c.dayNumber === dayNumber);
   if (!challenge) {
-    return { challenge: undefined, activePlayersAffected: 0, isUnlocked: false, resultsRevealed: false };
+    return {
+      challenge: undefined,
+      activePlayersAffected: 0,
+      isUnlocked: false,
+      resultsRevealed: false,
+    };
   }
 
   if (payload.title !== undefined) challenge.title = payload.title.trim();
   if (payload.dateLabel !== undefined) challenge.dateLabel = payload.dateLabel.trim();
   if (payload.forceRevealed !== undefined) challenge.forceRevealed = Boolean(payload.forceRevealed);
 
-  const activePlayers = Array.from(ctx.activeSessions.values()).filter(
-    (s) => s.dayNumber === dayNumber
-  );
+  const activePlayers = await redisService.getSessionsForDay(dayNumber);
 
   if (payload.unlockNow !== undefined) {
     if (payload.unlockNow) {
@@ -253,11 +249,7 @@ export function updateChallengeDay(
         payload.dateLabel === undefined &&
         (!challenge.dateLabel || Date.now() >= new Date(getDayEndDate(challenge)).getTime())
       ) {
-        const vnNow = new Date(Date.now() + 7 * 3600 * 1000);
-        const dd = String(vnNow.getUTCDate()).padStart(2, '0');
-        const mm = String(vnNow.getUTCMonth() + 1).padStart(2, '0');
-        const yyyy = vnNow.getUTCFullYear();
-        challenge.dateLabel = `${dd}/${mm}/${yyyy}`;
+        challenge.dateLabel = getVietnamDateAndHour().dateLabel;
       }
     } else {
       challenge.unlockDate = new Date(Date.now() + 86400000 * 365).toISOString();
@@ -266,9 +258,7 @@ export function updateChallengeDay(
       if (mode === 'FORCE') {
         challenge.forceLockedAt = Date.now();
         ctx.forceLockedDays.set(dayNumber, Date.now());
-        for (const s of activePlayers) {
-          ctx.activeSessions.delete(`${s.userId}:${dayNumber}`);
-        }
+        await redisService.deleteSessionsForDay(dayNumber);
       } else {
         challenge.forceLockedAt = null;
         ctx.forceLockedDays.delete(dayNumber);
@@ -276,7 +266,9 @@ export function updateChallengeDay(
     }
   }
 
-  ctx.save();
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(ctx, [dayNumber], false);
+
   return {
     challenge,
     activePlayersAffected: activePlayers.length,
@@ -286,8 +278,7 @@ export function updateChallengeDay(
   };
 }
 
-export function configureChallengeDays(ctx: StoreContext, totalDaysInput: number) {
-  ctx.reloadIfChanged();
+export async function configureChallengeDays(ctx: StoreContext, totalDaysInput: number) {
   const data = ctx.getData();
   const totalDays = Math.min(90, Math.max(1, Math.round(Number(totalDaysInput) || 21)));
   const existing = [...data.challenges].sort((a, b) => a.dayNumber - b.dayNumber);
@@ -295,6 +286,7 @@ export function configureChallengeDays(ctx: StoreContext, totalDaysInput: number
   const prevEventState = getChallengeEventState(ctx);
 
   data.challengeTotalDays = totalDays;
+  const addedDays: number[] = [];
 
   if (totalDays > previousTotalDays) {
     const generated = generateChallengeDays(totalDays);
@@ -309,11 +301,7 @@ export function configureChallengeDays(ctx: StoreContext, totalDaysInput: number
       if (hasSchedule && Number.isFinite(lastUnlockMs)) {
         const offsetFromLast = d - previousTotalDays;
         const targetMs = lastUnlockMs + offsetFromLast * 86400 * 1000;
-        const vnObj = new Date(targetMs + 7 * 3600 * 1000);
-        const dd = String(vnObj.getUTCDate()).padStart(2, '0');
-        const mm = String(vnObj.getUTCMonth() + 1).padStart(2, '0');
-        const yyyy = vnObj.getUTCFullYear();
-        baseItem.dateLabel = `${dd}/${mm}/${yyyy}`;
+        baseItem.dateLabel = getVietnamDateAndHour(targetMs).dateLabel;
         baseItem.unlockDate = new Date(targetMs).toISOString();
         baseItem.isPublished = true;
       } else {
@@ -322,16 +310,14 @@ export function configureChallengeDays(ctx: StoreContext, totalDaysInput: number
         baseItem.isPublished = false;
       }
       additions.push(baseItem);
+      addedDays.push(d);
     }
     data.challenges = [...existing, ...additions].sort((a, b) => a.dayNumber - b.dayNumber);
   } else if (totalDays < previousTotalDays) {
     data.challenges = existing.filter((c) => c.dayNumber <= totalDays);
-    for (const [key] of ctx.activeSessions.entries()) {
-      const dayNum = Number(key.split(':').pop());
-      if (dayNum > totalDays) ctx.activeSessions.delete(key);
-    }
-    for (const dayNum of Array.from(ctx.forceLockedDays.keys())) {
-      if (dayNum > totalDays) ctx.forceLockedDays.delete(dayNum);
+    for (let d = totalDays + 1; d <= previousTotalDays; d++) {
+      ctx.forceLockedDays.delete(d);
+      await redisService.deleteSessionsForDay(d);
     }
     for (const user of data.users) {
       const validAttempts = data.attempts.filter(
@@ -341,7 +327,10 @@ export function configureChallengeDays(ctx: StoreContext, totalDaysInput: number
     }
   }
 
-  ctx.save();
+  await ctx.saveAndWait();
+  if (addedDays.length > 0) {
+    syncChallengeDaysToPostgresAsync(ctx, addedDays, true);
+  }
   return {
     totalDays: data.challenges.length,
     previousTotalDays,
@@ -349,7 +338,7 @@ export function configureChallengeDays(ctx: StoreContext, totalDaysInput: number
   };
 }
 
-export function startChallengeSchedule(
+export async function startChallengeSchedule(
   ctx: StoreContext,
   options?: {
     totalDays?: number;
@@ -359,12 +348,11 @@ export function startChallengeSchedule(
     lockAllUntilStart?: boolean;
   }
 ) {
-  ctx.reloadIfChanged();
   ctx.forceLockedDays.clear();
   const data = ctx.getData();
 
   if (typeof options?.totalDays === 'number' && options.totalDays >= 1) {
-    configureChallengeDays(ctx, options.totalDays);
+    await configureChallengeDays(ctx, options.totalDays);
   }
 
   if (options?.lockAllUntilStart) {
@@ -376,8 +364,13 @@ export function startChallengeSchedule(
       c.forceLockedAt = null;
       c.forceRevealed = false;
     }
-    ctx.activeSessions.clear();
-    ctx.save();
+    await redisService.clearAllSessions(Math.max(90, data.challenges.length));
+    await ctx.saveAndWait();
+    syncChallengeDaysToPostgresAsync(
+      ctx,
+      data.challenges.map((c) => c.dayNumber),
+      false
+    );
     return {
       startFromDayNumber: 1,
       startDateLabel: '',
@@ -408,13 +401,13 @@ export function startChallengeSchedule(
     vnMonth = m - 1;
     vnDate = d;
   } else {
-    const vnNow = new Date(Date.now() + 7 * 3600 * 1000);
-    vnYear = vnNow.getUTCFullYear();
-    vnMonth = vnNow.getUTCMonth();
-    vnDate = vnNow.getUTCDate();
+    const vnNow = getVietnamDateAndHour();
+    vnYear = vnNow.year;
+    vnMonth = vnNow.month - 1;
+    vnDate = vnNow.day;
   }
 
-  const baseVnMidnightUtcMs = Date.UTC(vnYear, vnMonth, vnDate, 0, 0, 0, 0) - 7 * 3600 * 1000;
+  const baseVnMidnightUtcMs = vnMidnightUtcMs(vnYear, vnMonth, vnDate);
   const startDateLabel = `${String(vnDate).padStart(2, '0')}/${String(vnMonth + 1).padStart(2, '0')}/${vnYear}`;
 
   const unlockedDays: number[] = [];
@@ -423,12 +416,8 @@ export function startChallengeSchedule(
   for (const c of data.challenges) {
     const dayOffset = c.dayNumber - startDay;
     const targetUnlockUtcMs = baseVnMidnightUtcMs + dayOffset * 86400 * 1000;
-    const vnDayObj = new Date(targetUnlockUtcMs + 7 * 3600 * 1000);
-    const dd = String(vnDayObj.getUTCDate()).padStart(2, '0');
-    const mm = String(vnDayObj.getUTCMonth() + 1).padStart(2, '0');
-    const yyyy = vnDayObj.getUTCFullYear();
 
-    c.dateLabel = `${dd}/${mm}/${yyyy}`;
+    c.dateLabel = getVietnamDateAndHour(targetUnlockUtcMs).dateLabel;
     c.unlockDate = new Date(targetUnlockUtcMs).toISOString();
     c.forceLockedAt = null;
     c.forceRevealed = false;
@@ -442,7 +431,13 @@ export function startChallengeSchedule(
     data.pushConfig.notifiedUnlockedDays = [...unlockedDays];
   }
 
-  ctx.save();
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(
+    ctx,
+    data.challenges.map((c) => c.dayNumber),
+    false
+  );
+
   return {
     startFromDayNumber: startDay,
     startDateLabel,
@@ -453,12 +448,11 @@ export function startChallengeSchedule(
   };
 }
 
-export function addQuestionToDay(
+export async function addQuestionToDay(
   ctx: StoreContext,
   dayNumber: number,
   qData: Omit<QuestionItem, 'id' | 'challengeId' | 'orderIndex'>
-): QuestionItem | null {
-  ctx.reloadIfChanged();
+): Promise<QuestionItem | null> {
   const challenge = ctx.getData().challenges.find((c) => c.dayNumber === dayNumber);
   if (!challenge) return null;
 
@@ -470,17 +464,17 @@ export function addQuestionToDay(
   };
 
   challenge.questions.push(newQuestion);
-  ctx.save();
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(ctx, [dayNumber], true);
   return newQuestion;
 }
 
-export function updateQuestionInDay(
+export async function updateQuestionInDay(
   ctx: StoreContext,
   dayNumber: number,
   questionId: string,
   qData: Partial<QuestionItem>
-): QuestionItem | null {
-  ctx.reloadIfChanged();
+): Promise<QuestionItem | null> {
   const challenge = ctx.getData().challenges.find((c) => c.dayNumber === dayNumber);
   if (!challenge) return null;
 
@@ -501,16 +495,16 @@ export function updateQuestionInDay(
     orderIndex: challenge.questions[idx].orderIndex,
   };
 
-  ctx.save();
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(ctx, [dayNumber], true);
   return challenge.questions[idx];
 }
 
-export function deleteQuestionFromDay(
+export async function deleteQuestionFromDay(
   ctx: StoreContext,
   dayNumber: number,
   questionId: string
-): boolean {
-  ctx.reloadIfChanged();
+): Promise<boolean> {
   const challenge = ctx.getData().challenges.find((c) => c.dayNumber === dayNumber);
   if (!challenge) return false;
 
@@ -526,17 +520,20 @@ export function deleteQuestionFromDay(
     .map((q, index) => ({ ...q, orderIndex: index + 1 }));
 
   if (challenge.questions.length === beforeLen) return false;
-  ctx.save();
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(ctx, [dayNumber], true);
   return true;
 }
 
-export function copyQuestionsToAllDays(ctx: StoreContext, sourceDayNumber: number): number {
-  ctx.reloadIfChanged();
+export async function copyQuestionsToAllDays(
+  ctx: StoreContext,
+  sourceDayNumber: number
+): Promise<number> {
   const data = ctx.getData();
   const source = data.challenges.find((c) => c.dayNumber === sourceDayNumber);
   if (!source) return 0;
 
-  let updatedCount = 0;
+  const updatedDays: number[] = [];
   for (const c of data.challenges) {
     if (c.dayNumber === sourceDayNumber) continue;
     c.questions = source.questions.map((q, idx) => ({
@@ -545,19 +542,19 @@ export function copyQuestionsToAllDays(ctx: StoreContext, sourceDayNumber: numbe
       challengeId: c.id,
       orderIndex: idx + 1,
     }));
-    updatedCount++;
+    updatedDays.push(c.dayNumber);
   }
-  ctx.save();
-  return updatedCount;
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(ctx, updatedDays, true);
+  return updatedDays.length;
 }
 
-export function updateDayQ11Words(
+export async function updateDayQ11Words(
   ctx: StoreContext,
   dayNumber: number,
   words: WorkplaceWordItem[],
   cloneToAllDays = false
-): DailyChallengeItem | null {
-  ctx.reloadIfChanged();
+): Promise<DailyChallengeItem | null> {
   const data = ctx.getData();
   const cleanWords = (words || [])
     .filter((w) => w && String(w.word || '').trim().length > 0)
@@ -572,16 +569,15 @@ export function updateDayQ11Words(
       c.q11Words = JSON.parse(JSON.stringify(cleanWords));
     }
   }
-  ctx.save();
+  await ctx.saveAndWait();
   return challenge;
 }
 
-export function bulkImportQuestions(
+export async function bulkImportQuestions(
   ctx: StoreContext,
   rows: BulkImportQuestionRow[],
   options?: { mode?: 'overwrite' | 'append'; targetDayNumber?: number }
 ) {
-  ctx.reloadIfChanged();
   const data = ctx.getData();
   const mode = options?.mode || 'overwrite';
   const targetDay = options?.targetDayNumber;
@@ -623,44 +619,7 @@ export function bulkImportQuestions(
 
     for (const row of dayRows) {
       currentOrder++;
-      const rawType = String(row.questionType || '').trim().toUpperCase();
-      let questionType: QuestionType = 'LISTEN_AND_CHOOSE';
-
-      if (
-        rawType.includes('CHOOSE_AUDIO') ||
-        rawType.includes('CHON_AUDIO') ||
-        rawType.includes('CHỌN AUDIO') ||
-        rawType === '1' ||
-        rawType === 'AUDIO'
-      ) {
-        questionType = 'CHOOSE_AUDIO';
-      } else if (
-        rawType.includes('TRUE_FALSE') ||
-        rawType.includes('TRUE/FALSE') ||
-        rawType === '2' ||
-        rawType === 'TF' ||
-        rawType.includes('TRUE') ||
-        rawType.includes('ĐÚNG/SAI') ||
-        rawType.includes('DUNG/SAI')
-      ) {
-        questionType = 'TRUE_FALSE';
-      } else if (
-        rawType.includes('VOCAB') ||
-        rawType === '4' ||
-        rawType.includes('MEANING') ||
-        rawType.includes('NGHĨA') ||
-        rawType.includes('NGHIA')
-      ) {
-        questionType = 'VOCAB_MEANING';
-      } else if (
-        rawType.includes('FILL') ||
-        rawType.includes('BLANK') ||
-        rawType === '5' ||
-        rawType.includes('ĐIỀN') ||
-        rawType.includes('DIEN TU')
-      ) {
-        questionType = 'FILL_IN_THE_BLANK';
-      }
+      const questionType = normalizeBulkQuestionType(String(row.questionType || ''));
 
       let categoryLabel = String(row.categoryLabel || '').trim();
       if (!categoryLabel) {
@@ -671,7 +630,7 @@ export function bulkImportQuestions(
         else if (questionType === 'FILL_IN_THE_BLANK') categoryLabel = 'Điền từ chính xác';
       }
 
-      let targetWord = String(row.targetWord || '').trim();
+      const rawTargetWord = String(row.targetWord || '').trim();
       const statementText = row.statementText?.trim() || undefined;
       const promptText = String(row.promptText || '').trim();
       const promptAudioUrl = row.promptAudioUrl?.trim() || undefined;
@@ -679,58 +638,35 @@ export function bulkImportQuestions(
       const explanation = row.explanation?.trim() || '';
       const points = Number(row.points) > 0 ? Number(row.points) : 10;
 
-      let options: QuestionOption[] = [];
-      let correctOptionId = 'A';
-
-      const resolveMcqCorrect = (
-        rawVal: unknown,
-        optA: string,
-        optB: string,
-        optC?: string,
-        optD?: string
-      ): string => {
-        const clean = String(rawVal || 'A')
-          .trim()
-          .replace(/^(OPTION|ĐÁP ÁN|DAP AN|CÂU|CAU)\s+/i, '')
-          .trim();
-        const upper = clean.toUpperCase();
-        if (['A', 'B', 'C', 'D'].includes(upper)) return upper;
-        if (upper === '1') return 'A';
-        if (upper === '2') return 'B';
-        if (upper === '3') return 'C';
-        if (upper === '4') return 'D';
-        const lower = clean.toLowerCase();
-        if (lower) {
-          if (optA && optA.trim().toLowerCase() === lower) return 'A';
-          if (optB && optB.trim().toLowerCase() === lower) return 'B';
-          if (optC && optC.trim().toLowerCase() === lower) return 'C';
-          if (optD && optD.trim().toLowerCase() === lower) return 'D';
+      const normalized = normalizeBulkCorrectOption(
+        questionType,
+        String(row.correctOptionId || ''),
+        rawTargetWord,
+        {
+          optionA: row.optionA,
+          optionB: row.optionB,
+          optionC: row.optionC,
+          optionD: row.optionD,
         }
-        return 'A';
-      };
+      );
+
+      let options: QuestionOption[] = [];
+      const targetWord = normalized.targetWord;
+      const correctOptionId = normalized.correctOptionId;
 
       if (questionType === 'TRUE_FALSE') {
         options = [
           { id: 'A', text: row.optionA?.trim() || 'True – Đúng', hasOptionAudio: false },
           { id: 'B', text: row.optionB?.trim() || 'False – Sai', hasOptionAudio: false },
         ];
-        const rawCorr = String(row.correctOptionId || '').trim().toUpperCase();
-        correctOptionId =
-          rawCorr === 'B' ||
-          rawCorr === '2' ||
-          rawCorr === '0' ||
-          rawCorr === 'F' ||
-          rawCorr.includes('FALSE') ||
-          rawCorr.includes('SAI')
-            ? 'B'
-            : 'A';
       } else if (questionType === 'FILL_IN_THE_BLANK') {
         options = [];
-        const ans = targetWord || String(row.correctOptionId || '').trim();
-        targetWord = ans;
-        correctOptionId = ans.toLowerCase();
       } else if (questionType === 'CHOOSE_AUDIO') {
-        const buildAudioOpt = (id: 'A' | 'B' | 'C' | 'D', rawVal: string | undefined, idx: number): QuestionOption => {
+        const buildAudioOpt = (
+          id: 'A' | 'B' | 'C' | 'D',
+          rawVal: string | undefined,
+          idx: number
+        ): QuestionOption => {
           const trimmed = String(rawVal || '').trim();
           if (!trimmed) {
             return {
@@ -742,7 +678,7 @@ export function bulkImportQuestions(
           }
           if (trimmed.includes('|')) {
             const [left, right] = trimmed.split('|').map((s) => s.trim());
-            if (/^(https?:\/\/|\/uploads\/)/i.test(right) || /\.mp3(\?|$)/i.test(right)) {
+            if (/^(https?:\/\/|\/uploads\/|\/api\/uploads\/)/i.test(right) || /\.mp3(\?|$)/i.test(right)) {
               return {
                 id,
                 text: left || `Mẫu phát âm ${idx + 1}`,
@@ -752,7 +688,7 @@ export function bulkImportQuestions(
               };
             }
           }
-          if (/^(https?:\/\/|\/uploads\/)/i.test(trimmed) || /\.mp3(\?|$)/i.test(trimmed)) {
+          if (/^(https?:\/\/|\/uploads\/|\/api\/uploads\/)/i.test(trimmed) || /\.mp3(\?|$)/i.test(trimmed)) {
             return {
               id,
               text: `Mẫu phát âm ${idx + 1}`,
@@ -770,18 +706,14 @@ export function bulkImportQuestions(
           };
         };
 
-        const optA = row.optionA?.trim() || 'Audio A';
-        const optB = row.optionB?.trim() || 'Audio B';
-        const optC = row.optionC?.trim() || 'Audio C';
         options = [
-          buildAudioOpt('A', optA, 0),
-          buildAudioOpt('B', optB, 1),
-          buildAudioOpt('C', optC, 2),
+          buildAudioOpt('A', row.optionA?.trim() || 'Audio A', 0),
+          buildAudioOpt('B', row.optionB?.trim() || 'Audio B', 1),
+          buildAudioOpt('C', row.optionC?.trim() || 'Audio C', 2),
         ];
         if (row.optionD?.trim()) {
           options.push(buildAudioOpt('D', row.optionD.trim(), 3));
         }
-        correctOptionId = resolveMcqCorrect(row.correctOptionId, optA, optB, optC, row.optionD);
       } else {
         const optA = row.optionA?.trim() || 'Option A';
         const optB = row.optionB?.trim() || 'Option B';
@@ -789,15 +721,22 @@ export function bulkImportQuestions(
           { id: 'A', text: optA, spokenText: optA, hasOptionAudio: false },
           { id: 'B', text: optB, spokenText: optB, hasOptionAudio: false },
         ];
-        if (row.optionC?.trim()) options.push({ id: 'C', text: row.optionC.trim(), spokenText: row.optionC.trim(), hasOptionAudio: false });
-        if (row.optionD?.trim()) options.push({ id: 'D', text: row.optionD.trim(), spokenText: row.optionD.trim(), hasOptionAudio: false });
-        correctOptionId = resolveMcqCorrect(
-          row.correctOptionId,
-          optA,
-          optB,
-          row.optionC,
-          row.optionD
-        );
+        if (row.optionC?.trim()) {
+          options.push({
+            id: 'C',
+            text: row.optionC.trim(),
+            spokenText: row.optionC.trim(),
+            hasOptionAudio: false,
+          });
+        }
+        if (row.optionD?.trim()) {
+          options.push({
+            id: 'D',
+            text: row.optionD.trim(),
+            spokenText: row.optionD.trim(),
+            hasOptionAudio: false,
+          });
+        }
       }
 
       const hasPromptAudio = Boolean(
@@ -839,8 +778,8 @@ export function bulkImportQuestions(
     daySummaries[dayNumber] = challenge.questions.length;
   }
 
-  ctx.save();
-  syncBulkQuestionsToPostgresAsync(ctx, daysAffected, mode);
+  await ctx.saveAndWait();
+  syncChallengeDaysToPostgresAsync(ctx, daysAffected, true);
 
   return {
     success: true,

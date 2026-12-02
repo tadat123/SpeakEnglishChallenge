@@ -1,22 +1,22 @@
+import { calcChallengeMaxPoints, type Lang } from '@speak-right/shared';
 import { Q11SubmissionData } from '../PronunciationChallengeQ11';
 import { isAdminUrl } from '../../utils/adminRoutes';
-import { Lang } from '../../utils/i18n';
 
 export type TabType = 'home' | 'challenges' | 'leaderboard' | 'profile' | 'admin';
 
 export const VALID_TABS: TabType[] = ['home', 'challenges', 'leaderboard', 'profile', 'admin'];
 /** Các tab khách (chưa đăng nhập) được phép xem */
 export const GUEST_TABS: TabType[] = ['home', 'leaderboard'];
-export const GUEST_MODE_KEY = 'sr_guest_mode';
 export const GUEST_PENDING_KEY = 'sr_guest_pending_submission';
 
 export interface GuestPendingSubmission {
   dayNumber: number;
   title: string;
   dateLabel: string;
-  answers: Record<string, 'A' | 'B' | 'C' | 'D'>;
+  answers: Record<string, string>;
   clientTimeMs: number;
   q11Pronunciation: any;
+  guestSubmissionToken?: string;
   /** Hạn cuối để lưu (00:00 ngày hôm sau) */
   expiresAt: number;
 }
@@ -123,106 +123,7 @@ export function formatRelativeTime(
 }
 
 export function getChallengeMaxPoints(c: any): number {
-  if (typeof c?.totalPoints === 'number' && c.totalPoints > 0) return c.totalPoints;
-  if (typeof c?.questionCount === 'number' && c.questionCount > 0) return c.questionCount * 10;
-  return 100;
-}
-
-/** Chuẩn hóa chuỗi trả lời câu điền từ (không phân biệt HOA/thường, bỏ khoảng trắng & dấu câu thừa) */
-export function normalizeFillInBlankText(val: unknown): string {
-  return String(val ?? '')
-    .normalize('NFKC')
-    .trim()
-    .toLowerCase()
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/['’`´]/g, "'")
-    .replace(/[–—−]/g, '-')
-    .replace(/[.,!?;:]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-export function getFillInBlankAnswerText(q: any): string {
-  const target = String(q?.targetWord ?? '').trim();
-  if (target) return target;
-  return String(q?.correctOptionId ?? '').trim();
-}
-
-export function isFillInBlankCorrect(userAnswer: unknown, q: any): boolean {
-  const userNorm = normalizeFillInBlankText(userAnswer);
-  if (!userNorm) return false;
-
-  const candidates = [q?.targetWord, q?.correctOptionId]
-    .map((c) => String(c ?? '').trim())
-    .filter(Boolean)
-    .flatMap((c) => c.split('/').map((part) => normalizeFillInBlankText(part)))
-    .filter(Boolean);
-
-  for (const expectedNorm of candidates) {
-    if (userNorm === expectedNorm) return true;
-    const userCompact = userNorm.replace(/[.\s-]/g, '');
-    const expectedCompact = expectedNorm.replace(/[.\s-]/g, '');
-    if (expectedCompact.length >= 2 && userCompact === expectedCompact) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function gradeGuestQuiz(questions: any[], answers: Record<string, string>) {
-  let score = 0;
-  let totalPoints = 0;
-  let correctCount = 0;
-  let wrongCount = 0;
-
-  const detailedReview = questions.map((q: any) => {
-    const qPoints = Number(q.points) > 0 ? Number(q.points) : 10;
-    totalPoints += qPoints;
-
-    const selectedOptionId = answers?.[q.id] || null;
-    let isCorrect = false;
-
-    if (q.questionType === 'FILL_IN_THE_BLANK') {
-      isCorrect = isFillInBlankCorrect(answers?.[q.id], q);
-    } else {
-      isCorrect =
-        String(selectedOptionId || '').trim().toUpperCase() ===
-        String(q.correctOptionId || '').trim().toUpperCase();
-    }
-
-    if (isCorrect) {
-      score += qPoints;
-      correctCount += 1;
-    } else {
-      wrongCount += 1;
-    }
-    const correctOption = q.options?.find((o: any) => o.id === q.correctOptionId);
-    const selectedOption = q.options?.find((o: any) => o.id === selectedOptionId);
-    const fillTargetText = getFillInBlankAnswerText(q);
-    return {
-      questionId: q.id,
-      orderIndex: q.orderIndex,
-      questionType: q.questionType,
-      promptText: q.promptText,
-      statementText: q.statementText,
-      targetWord: q.questionType === 'FILL_IN_THE_BLANK' ? fillTargetText : q.targetWord,
-      promptAudioUrl: q.promptAudioUrl,
-      promptVideoUrl: q.promptVideoUrl,
-      options: q.options || [],
-      selectedOptionId,
-      selectedOptionText:
-        q.questionType === 'FILL_IN_THE_BLANK'
-          ? String(answers?.[q.id] || '').trim() || 'Chưa điền'
-          : selectedOption?.text || 'Chưa chọn',
-      correctOptionId: q.correctOptionId,
-      correctOptionText:
-        q.questionType === 'FILL_IN_THE_BLANK' ? fillTargetText : correctOption?.text || '',
-      isCorrect,
-      explanation: q.explanation,
-    };
-  });
-
-  return { score, totalPoints, correctCount, wrongCount, detailedReview };
+  return calcChallengeMaxPoints(c);
 }
 
 export const HOME_EVENT_THEMES: Record<

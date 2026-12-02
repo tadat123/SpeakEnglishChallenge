@@ -11,6 +11,7 @@ import {
   Square,
 } from 'lucide-react';
 import { formatYmdToDmy, getTodayVnYmd } from './adminTypes';
+import { apiFetch } from '../../utils/apiClient';
 import { appDialog } from '../AppDialogProvider';
 
 const parseDmyToYmd = (dmy?: string | null): string | null => {
@@ -98,11 +99,6 @@ export const AdminScheduleController: React.FC<AdminScheduleControllerProps> = (
     }
   }, [activeStartYmd, activeEventState?.startFromDayNumber, eventStatus]);
 
-  const headers = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-
   const effectiveTotalDays = totalDays || challengesLength || totalDaysInput;
   const isTotalDaysDirty = totalDaysInput !== effectiveTotalDays;
   const isFutureSchedule = scheduleStartDate > getTodayVnYmd();
@@ -116,9 +112,9 @@ export const AdminScheduleController: React.FC<AdminScheduleControllerProps> = (
     setTotalDaysInput(cleanTotal);
     setSavingTotalDays(true);
     try {
-      const res = await fetch('/api/admin/challenges/total-days', {
+      const res = await apiFetch('/api/admin/challenges/total-days', {
         method: 'PUT',
-        headers,
+        token,
         body: JSON.stringify({ totalDays: cleanTotal }),
       });
       const data = await res.json();
@@ -187,9 +183,9 @@ export const AdminScheduleController: React.FC<AdminScheduleControllerProps> = (
       const payload = options.lockAllUntilStart
         ? { ...options, totalDays: computedTotalDays }
         : { ...options, totalDays: computedTotalDays, startDateStr: chosenDate };
-      const res = await fetch('/api/admin/challenges/start-schedule', {
+      const res = await apiFetch('/api/admin/challenges/start-schedule', {
         method: 'POST',
-        headers,
+        token,
         body: JSON.stringify(payload),
       });
       const data = await res.json();

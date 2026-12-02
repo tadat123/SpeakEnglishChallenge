@@ -1,31 +1,35 @@
 import { FastifyInstance } from 'fastify';
 import { store } from '../services/store.js';
 import { pushService } from '../services/pushNotification.js';
+import { redisService } from '../services/redisClient.js';
 import { ipThreatManager } from '../middlewares/ddosProtection.js';
+import { adminSendNotificationSchema } from '../utils/validators.js';
 
 export function registerAdminUsersSecurityRoutes(app: FastifyInstance) {
-  app.get(
+  app.get<{ Querystring: { day?: string } }>(
     '/api/admin/dashboard/stats',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any) => {
+    { preHandler: [app.requireAdmin] },
+    async (request) => {
       const day = request.query?.day ? parseInt(request.query.day, 10) : undefined;
       return await store.getDashboardStats(day);
     }
   );
 
-  app.get(
+  app.get<{ Querystring: { search?: string; page?: string; limit?: string } }>(
     '/api/admin/users',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any) => {
-      const search = (request.query?.search as string) || '';
-      return { users: await store.getAdminUsers(search) };
+    { preHandler: [app.requireAdmin] },
+    async (request) => {
+      const search = request.query?.search || '';
+      const page = request.query?.page ? parseInt(request.query.page, 10) : 1;
+      const limit = request.query?.limit ? parseInt(request.query.limit, 10) : 200;
+      return await store.getAdminUsers(search, page, limit);
     }
   );
 
-  app.get(
+  app.get<{ Params: { userId: string } }>(
     '/api/admin/users/:userId/details',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const details = await store.getAdminUserDetails(request.params.userId);
       if (!details) {
         return reply.status(404).send({ message: 'Không tìm thấy người dùng' });
@@ -34,10 +38,10 @@ export function registerAdminUsersSecurityRoutes(app: FastifyInstance) {
     }
   );
 
-  app.delete(
+  app.delete<{ Params: { userId: string } }>(
     '/api/admin/users/:userId',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const ok = await store.deleteUser(request.params.userId);
       if (!ok) {
         return reply.status(404).send({ message: 'Không tìm thấy người dùng cần xóa.' });
@@ -46,10 +50,10 @@ export function registerAdminUsersSecurityRoutes(app: FastifyInstance) {
     }
   );
 
-  app.post(
+  app.post<{ Params: { userId: string }; Body: { newPassword?: string } }>(
     '/api/admin/users/:userId/reset-password',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const { newPassword } = request.body || {};
       if (!newPassword || newPassword.length < 6) {
         return reply.status(400).send({ message: 'Mật khẩu mới phải có ít nhất 6 ký tự.' });
@@ -62,10 +66,10 @@ export function registerAdminUsersSecurityRoutes(app: FastifyInstance) {
     }
   );
 
-  app.post(
+  app.post<{ Params: { userId: string } }>(
     '/api/admin/users/:userId/reset-progress',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
       const ok = await store.adminResetUserProgress(request.params.userId);
       if (!ok) {
         return reply.status(404).send({ message: 'Không tìm thấy người dùng cần reset tiến độ.' });
@@ -76,22 +80,28 @@ export function registerAdminUsersSecurityRoutes(app: FastifyInstance) {
 
   app.post(
     '/api/admin/notifications/send',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
-      const { targetType, targetValue, notifType, title, body, targetUrl } = request.body || {};
-      if (!title?.trim() || !body?.trim()) {
-        return reply.status(400).send({ success: false, message: 'Tiêu đề và nội dung thông báo là bắt buộc' });
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      const parsed = adminSendNotificationSchema.safeParse(request.body || {});
+      if (!parsed.success) {
+        return reply.status(400).send({
+          success: false,
+          message: parsed.error.issues[0]?.message || 'Dữ liệu thông báo không hợp lệ',
+        });
       }
+      const { targetType, targetValue, notifType, title, body, targetUrl } = parsed.data;
       if (targetType === 'user' && !targetValue) {
-        return reply.status(400).send({ success: false, message: 'Vui lòng chọn nhân viên nhận thông báo' });
+        return reply
+          .status(400)
+          .send({ success: false, message: 'Vui lòng chọn nhân viên nhận thông báo' });
       }
 
-      const result = pushService.enqueuePersonalizedNotification({
-        targetType: targetType === 'user' ? 'user' : 'all',
+      const result = await pushService.enqueuePersonalizedNotification({
+        targetType,
         targetValue,
         notifType,
-        title: title.trim(),
-        body: body.trim(),
+        title,
+        body,
         targetUrl: targetUrl?.trim() || '#challenges',
       });
 
@@ -102,36 +112,40 @@ export function registerAdminUsersSecurityRoutes(app: FastifyInstance) {
     }
   );
 
-  app.post(
-    '/api/admin/reset-system-fresh',
-    { preHandler: [(app as any).requireAdmin] },
-    async () => await store.resetToFreshAdminOnly()
-  );
-
   app.get(
     '/api/admin/security/stats',
-    { preHandler: [(app as any).requireAdmin] },
-    async () => ({
-      timestamp: new Date().toISOString(),
-      threatStats: ipThreatManager.getStats(),
-      serverSecurity: {
-        sqlInjectionProtection: 'ACTIVE (Deep Recursive WAF + Auto-ban on SQLi)',
-        antiF12AndDevTools: 'ACTIVE (Keyboard, ContextMenu, Metrics & Debugger Traps)',
-        ddosDefense: 'ACTIVE (IP Jail, Burst Limiter, Tiered Rate-Limit, Slowloris Timeouts)',
-        securityHeaders: 'ACTIVE (Helmet HSTS, NoSniff, X-Frame DENY)',
-      },
-    })
+    { preHandler: [app.requireAdmin] },
+    async () => {
+      const [threatStats, redisStatus] = await Promise.all([
+        ipThreatManager.getStats(),
+        redisService.pingRedis(),
+      ]);
+      return {
+        timestamp: new Date().toISOString(),
+        threatStats,
+        redisStatus,
+        burstLimitPerSec: ipThreatManager.BURST_MAX_REQUESTS,
+        serverSecurity: {
+          sqlInjectionProtection:
+            'ACTIVE (Parameterized Prisma SQL + WAF Query/Params/URL Scanner)',
+          antiCheatProtection:
+            'ACTIVE (Server Answer Stripping + Server Timer Floor + Quiz DevTools/Copy Lock)',
+          ddosDefense: `ACTIVE (${redisStatus === 'connected' ? 'Redis Shared IP Jail & Rate-Limit' : 'In-Memory IP Jail'}, ${ipThreatManager.BURST_MAX_REQUESTS} req/s Burst Limiter, Slowloris Timeouts)`,
+          securityHeaders: 'ACTIVE (Helmet HSTS, NoSniff, X-Frame DENY, Upload CSP Sandbox)',
+        },
+      };
+    }
   );
 
-  app.post(
+  app.post<{ Body: { ip?: string } }>(
     '/api/admin/security/unban',
-    { preHandler: [(app as any).requireAdmin] },
-    async (request: any, reply) => {
-      const { ip } = (request.body || {}) as { ip?: string };
+    { preHandler: [app.requireAdmin] },
+    async (request, reply) => {
+      const { ip } = request.body || {};
       if (!ip) {
         return reply.status(400).send({ message: 'Vui lòng cung cấp địa chỉ IP cần gỡ cấm.' });
       }
-      ipThreatManager.unbanIp(ip);
+      await ipThreatManager.unbanIp(ip);
       return { message: `Đã mở khóa IP ${ip} thành công!` };
     }
   );

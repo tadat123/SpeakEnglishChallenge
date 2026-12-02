@@ -70,8 +70,10 @@ self.addEventListener('push', (event) => {
     icon: iconUrl,
     badge: badgeUrl,
     tag: notifTag,
-    renotify: false,
-    vibrate: [200, 100, 200],
+    renotify: true,
+    silent: false,
+    timestamp: payload.timestamp || Date.now(),
+    vibrate: [200, 100, 200, 100, 300],
     requireInteraction: false,
     data: {
       notificationId: notifTag,
@@ -93,7 +95,8 @@ self.addEventListener('push', (event) => {
           },
         });
       }
-    });
+    })
+    .catch(() => {});
 
   event.waitUntil(Promise.all([showPromise, notifyClientsPromise]));
 });
@@ -174,5 +177,52 @@ self.addEventListener('notificationclick', (event) => {
           return self.clients.openWindow(targetUrl);
         }
       })
+  );
+});
+
+function swUrlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+// 7. Tự gia hạn Push Subscription khi hệ điều hành xoay vòng token ngầm lúc tắt màn hình
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        let appKey = event.oldSubscription?.options?.applicationServerKey || null;
+        if (!appKey) {
+          const vapidUrl = new URL('./api/push/vapid-public-key', self.registration.scope).href;
+          const res = await fetch(vapidUrl, { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.publicKey) {
+              appKey = swUrlBase64ToUint8Array(data.publicKey);
+            }
+          }
+        }
+        if (appKey) {
+          await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: appKey,
+          });
+        }
+        const clientsList = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of clientsList) {
+          client.postMessage({ type: 'PWA_SUBSCRIPTION_CHANGED' });
+        }
+      } catch {
+        // ignore background resubscribe errors
+      }
+    })()
   );
 });

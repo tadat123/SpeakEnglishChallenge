@@ -1,4 +1,4 @@
-export type PasswordStrengthLevel = 'EMPTY' | 'WEAK' | 'MEDIUM' | 'STRONG' | 'VERY_STRONG';
+type PasswordStrengthLevel = 'EMPTY' | 'WEAK' | 'MEDIUM' | 'STRONG' | 'VERY_STRONG';
 
 export interface PasswordCriteria {
   minLength: boolean;

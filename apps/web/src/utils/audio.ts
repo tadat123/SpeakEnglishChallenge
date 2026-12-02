@@ -1,15 +1,22 @@
-import { resolveMediaUrl } from './clientApiFallback';
+import { decodeTtsText } from '@speak-right/shared';
+import { resolveMediaUrl } from './apiClient';
 
-export function playPronunciation(textToSpeak: string, audioUrl?: string, rate = 0.92): void {
+export function playPronunciation(
+  textToSpeak: string,
+  audioUrl?: string,
+  rate = 0.92,
+  ttsToken?: string,
+): void {
+  const spokenText = (textToSpeak || '').trim() || decodeTtsText(ttsToken);
   if (audioUrl) {
     const resolved = resolveMediaUrl(audioUrl);
     const audio = new Audio(resolved || audioUrl);
     audio.play().catch(() => {
-      speakWithSynthesis(textToSpeak, rate);
+      speakWithSynthesis(spokenText, rate);
     });
     return;
   }
-  speakWithSynthesis(textToSpeak, rate);
+  speakWithSynthesis(spokenText, rate);
 }
 
 function speakWithSynthesis(text: string, rate: number): void {

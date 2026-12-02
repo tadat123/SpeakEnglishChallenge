@@ -1,6 +1,6 @@
 import React from 'react';
 import { Eye, EyeOff, FileUp, Save, Sparkles, Trash2, X } from 'lucide-react';
-import { resolveMediaUrl } from '../../utils/clientApiFallback';
+import { resolveMediaUrl } from '../../utils/apiClient';
 import { EventPopupItem } from '../SpeakRightEventsPopup';
 
 interface AdminEventModalsProps {

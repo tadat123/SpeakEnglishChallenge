@@ -1,14 +1,27 @@
 import fs from 'fs';
 import path from 'path';
-import { AttemptRecord, DatabaseShape, StoreContext, UserRecord } from './storeTypes.js';
-import { DailyChallengeItem } from '../seedData.js';
-import { invalidateLeaderboardCache } from './adminStatsStore.js';
+import type { Prisma } from '@prisma/client';
+import type { DailyChallengeItem } from '@speak-right/shared';
+import { redisService } from '../redisClient.js';
+import {
+  AttemptRecord,
+  DatabaseShape,
+  PushCampaignRecord,
+  PwaPushSubscriptionRecord,
+  StoreContext,
+  UserRecord,
+} from './storeTypes.js';
 
-/**
- * Xóa triệt để mọi tàn dư file db.json cũ trên ổ đĩa sau khi đã chuyển 100% sang PostgreSQL.
- */
-function purgeLegacyJsonFiles(): any | null {
-  let legacyParsed: any | null = null;
+let legacyPurged = false;
+let tableInitialized = false;
+let pendingSavePromise: Promise<void> | null = null;
+
+/** Removes any legacy db.json files once on process startup. */
+function purgeLegacyJsonFilesOnce(): Record<string, unknown> | null {
+  if (legacyPurged) return null;
+  legacyPurged = true;
+
+  let legacyParsed: Record<string, unknown> | null = null;
   const dirs = [
     path.resolve(process.cwd(), 'apps', 'api', 'data'),
     path.resolve(process.cwd(), 'data'),
@@ -20,30 +33,27 @@ function purgeLegacyJsonFiles(): any | null {
       if (fs.existsSync(legacyFile)) {
         try {
           legacyParsed = JSON.parse(fs.readFileSync(legacyFile, 'utf-8'));
-        } catch {}
+        } catch {
+          // ignore corrupt legacy json
+        }
       }
       for (const name of fs.readdirSync(dir)) {
         if (name === 'db.json' || name.startsWith('db.json.tmp')) {
           try {
             fs.unlinkSync(path.join(dir, name));
             console.log(`[PostgreSQL Migration] Đã xóa vĩnh viễn file cũ: ${name}`);
-          } catch {}
+          } catch {
+            // ignore
+          }
         }
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
   }
   return legacyParsed;
 }
 
-let lastPgSyncMs = 0;
-let localAppStateVersion = 0;
-let tableInitialized = false;
-let pendingSavePromise: Promise<void> | null = null;
-
-/**
- * Khởi tạo bảng AppStateStore trong PostgreSQL (lưu lịch trình, câu hỏi chi tiết, sự kiện, cấu hình push, phiên thi).
- * Tuyệt đối KHÔNG sử dụng file db.json trên ổ đĩa.
- */
 export async function ensurePostgresAppStateTable(
   prisma: ReturnType<StoreContext['getPrisma']>
 ): Promise<void> {
@@ -65,30 +75,29 @@ export async function ensurePostgresAppStateTable(
 }
 
 /**
- * Ghi trạng thái cấu hình & đề thi vào bảng AppStateStore của PostgreSQL (tăng version nguyên tử để đồng bộ giữa các container api-1, api-2, api-3).
+ * Persists lightweight shared configuration (challenges, events, pushConfig, recent notifications, devices)
+ * to AppStateStore in PostgreSQL and increments atomic version + broadcasts Pub/Sub invalidation.
+ * Active sessions, PWA subscriptions, and push campaigns are stored separately in Redis / relational tables.
  */
 export function saveAppStateToPostgres(ctx: StoreContext): Promise<void> {
   const prisma = ctx.getPrisma();
-  if (!prisma) return Promise.resolve();
+  if (!prisma) {
+    ctx.setStateVersion(ctx.getStateVersion() + 1);
+    return Promise.resolve();
+  }
 
   const runSave = async () => {
     try {
       await ensurePostgresAppStateTable(prisma);
       const data = ctx.getData();
-      const activeSessionsObj = Object.fromEntries(ctx.activeSessions.entries());
 
-      // Chỉ lưu cấu hình, đề thi, sự kiện, thông báo và phiên thi (~45KB) vào AppStateStore.
-      // Toàn bộ 30.000 Users và 600.000 Attempts được lưu riêng trong bảng chuẩn "User" và "ChallengeAttempt".
       const statePayload = {
         challenges: data.challenges,
         challengeTotalDays: data.challengeTotalDays || data.challenges.length || 21,
         events: data.events || [],
         pushConfig: data.pushConfig,
         inAppNotifications: (data.inAppNotifications || []).slice(0, 200),
-        pwaSubscriptions: data.pwaSubscriptions || [],
-        pushCampaigns: (data.pushCampaigns || []).slice(0, 100),
-        devices: data.devices || [],
-        activeSessions: activeSessionsObj,
+        devices: (data.devices || []).slice(-5000),
       };
 
       const jsonStr = JSON.stringify(statePayload);
@@ -104,7 +113,9 @@ export function saveAppStateToPostgres(ctx: StoreContext): Promise<void> {
       );
 
       if (rows && rows[0]?.version) {
-        localAppStateVersion = Number(rows[0].version) || localAppStateVersion + 1;
+        const nextVersion = Number(rows[0].version) || ctx.getStateVersion() + 1;
+        ctx.setStateVersion(nextVersion);
+        redisService.publishStateChanged(nextVersion);
       }
     } catch (err: any) {
       console.error('[PostgreSQL] Lỗi khi lưu AppStateStore:', err?.message || err);
@@ -122,9 +133,88 @@ export async function waitForPendingPostgresSave(): Promise<void> {
   }
 }
 
-/**
- * Nạp trạng thái AppStateStore từ PostgreSQL khi khởi động hoặc khi phát hiện container khác vừa cập nhật version mới.
- */
+async function migrateLegacyRelationalItemsFromAppState(
+  prisma: NonNullable<ReturnType<StoreContext['getPrisma']>>,
+  rawPayload: Record<string, any>
+): Promise<boolean> {
+  let migrated = false;
+
+  if (Array.isArray(rawPayload.pwaSubscriptions) && rawPayload.pwaSubscriptions.length > 0) {
+    migrated = true;
+    try {
+      const existingCount = await prisma.pwaPushSubscription.count();
+      if (existingCount === 0) {
+        const subs = rawPayload.pwaSubscriptions as PwaPushSubscriptionRecord[];
+        for (const s of subs) {
+          if (!s?.endpoint || !s.userId) continue;
+          await prisma.pwaPushSubscription
+            .upsert({
+              where: { endpoint: s.endpoint },
+              update: {},
+              create: {
+                id: s.id,
+                endpoint: s.endpoint,
+                p256dh: s.keys?.p256dh || '',
+                auth: s.keys?.auth || '',
+                userId: s.userId,
+                employeeId: s.employeeId || null,
+                fullName: s.fullName || null,
+                isPwaInstalled: s.isPwaInstalled ?? true,
+                userAgent: s.userAgent || null,
+                lastNotifiedAt: s.lastNotifiedAt ? new Date(s.lastNotifiedAt) : null,
+              },
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // ignore migration failure
+    }
+  }
+
+  if (Array.isArray(rawPayload.pushCampaigns) && rawPayload.pushCampaigns.length > 0) {
+    migrated = true;
+    try {
+      const existingCount = await prisma.pushCampaign.count();
+      if (existingCount === 0) {
+        const camps = rawPayload.pushCampaigns as PushCampaignRecord[];
+        for (const c of camps.slice(0, 30)) {
+          if (!c?.id) continue;
+          await prisma.pushCampaign
+            .create({
+              data: {
+                id: c.id,
+                type: c.type,
+                title: c.title,
+                body: c.body,
+                targetUrl: c.targetUrl,
+                totalTargets: c.totalTargets || 0,
+                sentCount: c.sentCount || 0,
+                successCount: c.successCount || 0,
+                failedCount: c.failedCount || 0,
+                staggerIntervalMs: c.staggerIntervalMs || 1500,
+                totalSpreadMs: c.totalSpreadMs || 0,
+                status: c.status || 'COMPLETED',
+                createdAt: c.createdAt ? new Date(c.createdAt) : new Date(),
+                completedAt: c.completedAt ? new Date(c.completedAt) : null,
+              },
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // ignore migration failure
+    }
+  }
+
+  if (rawPayload.activeSessions) {
+    migrated = true;
+  }
+
+  return migrated;
+}
+
+/** Loads AppStateStore from PostgreSQL on startup or when remote version changes. */
 export async function loadAppStateFromPostgres(ctx: StoreContext): Promise<boolean> {
   const prisma = ctx.getPrisma();
   if (!prisma) return false;
@@ -135,24 +225,23 @@ export async function loadAppStateFromPostgres(ctx: StoreContext): Promise<boole
       `SELECT "payload", "version"::text AS "version" FROM "AppStateStore" WHERE "key" = 'app_state' LIMIT 1`
     );
 
-    const legacyData = purgeLegacyJsonFiles();
+    const legacyData = purgeLegacyJsonFilesOnce();
 
     if (!rows || rows.length === 0 || !rows[0].payload) {
-      // Nếu có dữ liệu đề thi từ bản cũ vừa được di trú thì nạp vào PostgreSQL trước khi xóa hẳn file
       if (legacyData) {
         const data = ctx.getData();
         if (Array.isArray(legacyData.challenges) && legacyData.challenges.length > 0) {
-          data.challenges = legacyData.challenges;
+          data.challenges = legacyData.challenges as DailyChallengeItem[];
           data.challengeTotalDays =
             typeof legacyData.challengeTotalDays === 'number'
               ? legacyData.challengeTotalDays
               : legacyData.challenges.length;
         }
         if (Array.isArray(legacyData.events) && legacyData.events.length > 0) {
-          data.events = legacyData.events;
+          data.events = legacyData.events as DatabaseShape['events'];
         }
         if (legacyData.pushConfig) {
-          data.pushConfig = legacyData.pushConfig;
+          data.pushConfig = legacyData.pushConfig as DatabaseShape['pushConfig'];
         }
       }
       await saveAppStateToPostgres(ctx);
@@ -181,30 +270,22 @@ export async function loadAppStateFromPostgres(ctx: StoreContext): Promise<boole
       const notifs = rawPayload.inAppNotifications;
       data.inAppNotifications = notifs;
       if (notifs.length > 0 && notifs[0]?.deliveredAt) {
-        ctx.setLastNotificationTimestamp(
-          new Date(notifs[0].deliveredAt).getTime()
-        );
+        ctx.setLastNotificationTimestamp(new Date(notifs[0].deliveredAt).getTime());
       }
-    }
-    if (Array.isArray(rawPayload.pwaSubscriptions)) {
-      data.pwaSubscriptions = rawPayload.pwaSubscriptions;
-    }
-    if (Array.isArray(rawPayload.pushCampaigns)) {
-      data.pushCampaigns = rawPayload.pushCampaigns;
     }
     if (Array.isArray(rawPayload.devices)) {
       data.devices = rawPayload.devices;
     }
-    if (rawPayload.activeSessions && typeof rawPayload.activeSessions === 'object') {
-      ctx.activeSessions.clear();
-      for (const [k, v] of Object.entries(rawPayload.activeSessions)) {
-        ctx.activeSessions.set(k, v as any);
-      }
+
+    const hadLegacyBlobFields = await migrateLegacyRelationalItemsFromAppState(prisma, rawPayload);
+
+    ctx.ensurePushState(data);
+    ctx.setStateVersion(remoteVersion);
+
+    if (hadLegacyBlobFields) {
+      await saveAppStateToPostgres(ctx);
     }
 
-    ctx.ensurePushState(data as DatabaseShape);
-    localAppStateVersion = remoteVersion;
-    invalidateLeaderboardCache();
     return true;
   } catch (err: any) {
     console.warn('[PostgreSQL] loadAppStateFromPostgres notice:', err?.message || err);
@@ -212,9 +293,7 @@ export async function loadAppStateFromPostgres(ctx: StoreContext): Promise<boole
   }
 }
 
-/**
- * Kiểm tra nhanh version trong PostgreSQL (chỉ ~0.2ms) để đồng bộ tức thì giữa api-1, api-2, api-3.
- */
+/** Lightweight version check (~0.2ms) for fallback sync when Redis Pub/Sub is unavailable. */
 export async function checkAndReloadAppStateFromPostgres(ctx: StoreContext): Promise<void> {
   const prisma = ctx.getPrisma();
   if (!prisma) return;
@@ -225,120 +304,12 @@ export async function checkAndReloadAppStateFromPostgres(ctx: StoreContext): Pro
     );
     if (rows && rows[0]?.version) {
       const remoteVersion = Number(rows[0].version) || 0;
-      if (remoteVersion !== localAppStateVersion) {
+      if (remoteVersion !== ctx.getStateVersion()) {
         await loadAppStateFromPostgres(ctx);
       }
     }
   } catch {
     // Ignore transient query errors
-  }
-}
-
-/** Đồng bộ dữ liệu Users & ChallengeAttempts từ PostgreSQL lên bộ nhớ đệm RAM (tối ưu O(N+M) cho 30.000 người dùng) */
-export async function syncDatabaseWithPostgres(ctx: StoreContext, force = false): Promise<void> {
-  const prisma = ctx.getPrisma();
-  if (!prisma) return;
-
-  const now = Date.now();
-  if (!force && now - lastPgSyncMs < 2000) {
-    await checkAndReloadAppStateFromPostgres(ctx);
-    return;
-  }
-  lastPgSyncMs = now;
-
-  try {
-    await checkAndReloadAppStateFromPostgres(ctx);
-
-    const [dbUsers, dbChallenges, dbAttempts] = await Promise.all([
-      prisma.user.findMany(),
-      prisma.dailyChallenge.findMany().catch(() => []),
-      prisma.challengeAttempt.findMany().catch(() => []),
-    ]);
-
-    const data = ctx.getData();
-
-    const challengeIdToDay = new Map<number, number>();
-    for (const dc of dbChallenges || []) {
-      challengeIdToDay.set(dc.id, dc.dayNumber);
-    }
-
-    // 1. PostgreSQL là nguồn chân lý duy nhất (Single Source of Truth) cho Users & Attempts.
-    // Tuyệt đối không upsert ngược user từ RAM vào PostgreSQL để tránh hồi sinh user đã bị Admin xóa ở container khác.
-    const nextUsers: UserRecord[] = [];
-    if (dbUsers && dbUsers.length > 0) {
-      for (const u of dbUsers) {
-        nextUsers.push({
-          id: u.id,
-          employeeId: u.employeeId,
-          fullName: u.fullName,
-          email: u.email,
-          phone: u.phone || '',
-          department: u.department || '',
-          avatarUrl: u.avatarUrl || '',
-          passwordHash: u.passwordHash,
-          role: u.role as 'USER' | 'ADMIN',
-          totalScore: u.totalScore || 0,
-          totalTimeMs: u.totalTimeMs || 0,
-          completedDays: u.completedDays || 0,
-          resetOtpCode: u.resetOtpCode || null,
-          resetToken: u.resetToken || null,
-          resetExpiresAt: u.resetExpiresAt ? u.resetExpiresAt.toISOString() : null,
-          createdAt: u.createdAt.toISOString(),
-        });
-      }
-      data.users = nextUsers;
-    }
-
-    // 2. Đồng bộ Attempts trực tiếp từ PostgreSQL
-    if (dbAttempts) {
-      const nextAttempts: AttemptRecord[] = [];
-      for (const a of dbAttempts) {
-        const dayNum = challengeIdToDay.get(a.challengeId) ?? a.challengeId;
-        nextAttempts.push({
-          id: a.id,
-          userId: a.userId,
-          challengeId: a.challengeId,
-          dayNumber: dayNum,
-          score: a.score,
-          practiceScore:
-            (a.answersDetail as any)?._meta?.practiceScore ??
-            (a.answersDetail as any)?._meta?.rawScore ??
-            a.score,
-          isExpired: Boolean((a.answersDetail as any)?._meta?.isExpired),
-          correctCount: a.correctCount,
-          wrongCount: a.wrongCount,
-          timeSpentMs: a.timeSpentMs,
-          answersDetail: (a.answersDetail as any) || {},
-          startedAt: a.startedAt.toISOString(),
-          completedAt: a.completedAt.toISOString(),
-        });
-      }
-      data.attempts = nextAttempts;
-    }
-
-    // 3. Gom nhóm attempts theo userId trong 1 lượt duyệt O(M) để cập nhật điểm chính xác trên RAM
-    const attemptsByUser = new Map<string, AttemptRecord[]>();
-    for (const a of data.attempts) {
-      let arr = attemptsByUser.get(a.userId);
-      if (!arr) {
-        arr = [];
-        attemptsByUser.set(a.userId, arr);
-      }
-      arr.push(a);
-    }
-
-    for (const local of data.users) {
-      const userAttempts = attemptsByUser.get(local.id);
-      if (userAttempts && userAttempts.length > 0) {
-        local.totalScore = userAttempts.reduce((acc, a) => acc + (Number(a.score) || 0), 0);
-        local.totalTimeMs = userAttempts.reduce((acc, a) => acc + (Number(a.timeSpentMs) || 0), 0);
-        local.completedDays = new Set(userAttempts.map((a) => a.dayNumber)).size;
-      }
-    }
-
-    invalidateLeaderboardCache();
-  } catch (e: any) {
-    console.warn('Prisma syncFromPostgres notice:', e?.message || e);
   }
 }
 
@@ -382,22 +353,43 @@ export async function syncUserCreateToPostgres(
   }
 }
 
-export async function syncAttemptToPostgres(
-  prisma: ReturnType<StoreContext['getPrisma']>,
+export async function recordAttemptInPostgres(
+  prisma: NonNullable<ReturnType<StoreContext['getPrisma']>>,
   user: UserRecord | undefined,
   challengeItem: DailyChallengeItem | undefined,
   attempt: AttemptRecord
-): Promise<void> {
-  if (!prisma) return;
-  try {
+): Promise<{ isFirstOfficialAttempt: boolean }> {
+  const pgChallenge = await prisma.dailyChallenge.upsert({
+    where: { dayNumber: attempt.dayNumber },
+    update: {
+      title: challengeItem?.title || `Day ${attempt.dayNumber}`,
+      unlockDate: new Date(challengeItem?.unlockDate || Date.now()),
+      isPublished: Boolean(challengeItem?.isPublished ?? true),
+    },
+    create: {
+      dayNumber: attempt.dayNumber,
+      title: challengeItem?.title || `Day ${attempt.dayNumber}`,
+      unlockDate: new Date(challengeItem?.unlockDate || Date.now()),
+      isPublished: Boolean(challengeItem?.isPublished ?? true),
+    },
+  });
+
+  const existing = await prisma.challengeAttempt.findUnique({
+    where: {
+      userId_challengeId: { userId: attempt.userId, challengeId: pgChallenge.id },
+    },
+    select: { id: true },
+  });
+
+  if (existing) {
+    return { isFirstOfficialAttempt: false };
+  }
+
+  await prisma.$transaction(async (tx) => {
     if (user) {
-      await prisma.user.upsert({
+      await tx.user.upsert({
         where: { employeeId: user.employeeId },
-        update: {
-          totalScore: user.totalScore,
-          totalTimeMs: user.totalTimeMs,
-          completedDays: user.completedDays,
-        },
+        update: {},
         create: {
           id: user.id,
           employeeId: user.employeeId,
@@ -408,40 +400,12 @@ export async function syncAttemptToPostgres(
           avatarUrl: user.avatarUrl || null,
           passwordHash: user.passwordHash,
           role: user.role,
-          totalScore: user.totalScore,
-          totalTimeMs: user.totalTimeMs,
-          completedDays: user.completedDays,
         },
       });
     }
 
-    const pgChallenge = await prisma.dailyChallenge.upsert({
-      where: { dayNumber: attempt.dayNumber },
-      update: {
-        title: challengeItem?.title || `Day ${attempt.dayNumber}`,
-        unlockDate: new Date(challengeItem?.unlockDate || Date.now()),
-        isPublished: Boolean(challengeItem?.isPublished ?? true),
-      },
-      create: {
-        dayNumber: attempt.dayNumber,
-        title: challengeItem?.title || `Day ${attempt.dayNumber}`,
-        unlockDate: new Date(challengeItem?.unlockDate || Date.now()),
-        isPublished: Boolean(challengeItem?.isPublished ?? true),
-      },
-    });
-
-    await prisma.challengeAttempt.upsert({
-      where: {
-        userId_challengeId: { userId: attempt.userId, challengeId: pgChallenge.id },
-      },
-      update: {
-        score: attempt.score,
-        correctCount: attempt.correctCount,
-        wrongCount: attempt.wrongCount,
-        timeSpentMs: attempt.timeSpentMs,
-        answersDetail: attempt.answersDetail as any,
-      },
-      create: {
+    await tx.challengeAttempt.create({
+      data: {
         id: attempt.id,
         userId: attempt.userId,
         challengeId: pgChallenge.id,
@@ -449,24 +413,40 @@ export async function syncAttemptToPostgres(
         correctCount: attempt.correctCount,
         wrongCount: attempt.wrongCount,
         timeSpentMs: attempt.timeSpentMs,
-        answersDetail: attempt.answersDetail as any,
+        answersDetail: attempt.answersDetail as Prisma.InputJsonValue,
         startedAt: new Date(attempt.startedAt),
         completedAt: new Date(attempt.completedAt),
       },
     });
-  } catch (err: any) {
-    console.error('[DB Error] Không thể lưu bài nộp vào PostgreSQL:', err?.message || err);
-  }
+
+    const agg = await tx.challengeAttempt.aggregate({
+      where: { userId: attempt.userId },
+      _sum: { score: true, timeSpentMs: true },
+      _count: { _all: true },
+    });
+
+    await tx.user.update({
+      where: { id: attempt.userId },
+      data: {
+        totalScore: agg._sum.score ?? 0,
+        totalTimeMs: agg._sum.timeSpentMs ?? 0,
+        completedDays: agg._count._all ?? 0,
+      },
+    });
+  });
+
+  return { isFirstOfficialAttempt: true };
 }
 
-export function syncBulkQuestionsToPostgresAsync(
+export function syncChallengeDaysToPostgresAsync(
   ctx: StoreContext,
   daysAffected: number[],
-  mode: 'overwrite' | 'append'
+  replaceQuestions = true
 ): void {
   const prisma = ctx.getPrisma();
-  if (!prisma) return;
-  (async () => {
+  if (!prisma || daysAffected.length === 0) return;
+
+  void (async () => {
     try {
       const data = ctx.getData();
       for (const dayNum of daysAffected) {
@@ -486,27 +466,27 @@ export function syncBulkQuestionsToPostgresAsync(
             isPublished: ch.isPublished,
           },
         });
-        if (mode === 'overwrite') {
+        if (replaceQuestions) {
           await prisma.question.deleteMany({ where: { challengeId: pChallenge.id } });
-        }
-        for (const q of ch.questions) {
-          await prisma.question.create({
-            data: {
-              challengeId: pChallenge.id,
-              orderIndex: q.orderIndex,
-              promptText: q.promptText,
-              targetWord: q.targetWord,
-              promptAudioUrl: q.promptAudioUrl,
-              options: q.options as any,
-              correctOptionId: q.correctOptionId,
-              explanation: q.explanation,
-              points: q.points,
-            },
-          });
+          if (ch.questions.length > 0) {
+            await prisma.question.createMany({
+              data: ch.questions.map((q) => ({
+                challengeId: pChallenge.id,
+                orderIndex: q.orderIndex,
+                promptText: q.promptText,
+                targetWord: q.targetWord,
+                promptAudioUrl: q.promptAudioUrl,
+                options: q.options as unknown as Prisma.InputJsonValue,
+                correctOptionId: q.correctOptionId,
+                explanation: q.explanation,
+                points: q.points,
+              })),
+            });
+          }
         }
       }
     } catch (err: any) {
-      console.warn('[Prisma Sync Questions] Failed or table Question not present:', err?.message);
+      console.warn('[Prisma Sync Questions] notice:', err?.message || err);
     }
-  })().catch((err: any) => console.warn('[Prisma Question Sync Error]', err?.message));
+  })();
 }

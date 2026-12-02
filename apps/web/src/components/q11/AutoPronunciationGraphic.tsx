@@ -1,5 +1,5 @@
 import React from 'react';
-import type { WorkplaceWordItem } from './q11Data';
+import type { WorkplaceWordItem } from '@speak-right/shared';
 import { analyzeWordPronunciation } from './q11Analyzer';
 
 export interface AutoPronunciationGraphicProps {
